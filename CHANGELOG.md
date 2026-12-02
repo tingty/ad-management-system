@@ -2,7 +2,32 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
-## V4.154 模仿创作视频：紧凑布局与一键自动流水线
+## V4.155 修复多模板拉取落库 template_id 遗漏（PartnerStack 等渠道报表无数据）
+**发布日期**：2026-12-02 10:09
+**变更类型**：修复、优化、新增
+**涉及模块**：广告主数据、广告主 API、数据接入与落库、调度与回填、广告主报表、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：排查并修复「PartnerStack 已建连接并拉取但广告主报表无数据」的根因——V4.138 多模板改造后，`ingest_records()` 默认 `template_id=CJ`，但手动「立即拉取明细」路由与调度器拉取/回填重算三处调用都未传 `template_id`，导致非 CJ 渠道记录被按 CJ 字段映射解析、幂等键 `commissionId` 不存在而整批 skipped，从未落库，报表自然查不到。修复后按连接的 `template_code` 落库，PartnerStack / Awin / Rakuten 全部受益。
+**更新要点**
+- 【修复】`routers.api_advertiser_fetch`：`ingest_records()` 显式传 `template_id=r.template_code`，立即拉取明细按连接模板落库。
+- 【修复】`advertiser_scheduler.fetch_window`：定时与回填拉取的 `ingest_records()` 显式传 `template_id=conn.template_code`。
+- 【修复】`advertiser_scheduler.backfill`：回填结束的 `recalc_all_voids()` 显式传 `template_id=conn.template_code`，避免按 CJ 订单键误算其他渠道取消单。
+- 【新增】专项测试 `tests/test_advertiser_template_ingest_v4155.py`：5 项覆盖三处调用点、PartnerStack 端到端落库与报表 KPI/明细可见、静态守约「不得依赖默认 template_id」；修复前 5 项全失败、修复后全通过，证明测试有效。
+**本次优化与更改的功能 / 模块**
+- 【修复】多模板数据接入：任何非 CJ 渠道的手动拉取、定时拉取、历史回填均按其自身字段映射落库，报表可见。
+- 【优化】根因防护：新增静态守约测试，防止未来新增调用点再次遗漏 `template_id`。
+**影响范围**
+- 仅改三处落库调用点与新增专项测试；不改字段映射、不改表结构、不改报表查询层、不改前端。
+- CJ 行为完全不变（连接 template_code 本就是 CJ，与旧默认值一致）；V4.138 之前的存量 CJ 数据不受影响。
+- 已用旧代码拉取过但因本 bug 未落库的 PartnerStack/Awin/Rakuten 数据：修复上线后需对相应连接重新执行一次「立即拉取明细」或「历史回填」即可补齐（幂等，不会重复计佣）。
+- 报表默认「本月」窗口，跨月历史数据需在报表切换日期区间；此为既有展示口径，非本次 bug。
+- 回滚：回退本版代码即可；已正确落库的数据保留。
+**验证**
+- 专项：V4.155 5 passed（修复前同测试 5 failed，证明抓到真实 bug）。
+- 既有相关专项全绿：ingest v4132 14 / v4139 4、scheduler v4134 13、partnerstack v4143 11 / v4144 13、protocol v4138 18、rakuten v4150 16、reports v4135 16。
+- 隔离库全量后端回归：干净代码副本 + 隔离 `DATABASE_URL` 下 Ran 860 / OK（5 skipped），无新增失败。
+- 前端：`npx tsc --noEmit` 通过（本次纯后端改动，前端零变更）。
+- 发版：`prepare_release --sync` 重建发布数据后独立进程 `--check` 校验系统版本、CHANGELOG 与发布数据一致。
+=== 时间
 **发布日期**：2026-12-02 09:50
 **变更类型**：新增、优化
 **涉及模块**：模仿创作视频、前端表单、任务流水线、样式契约、专项测试、发版数据、新版通知、系统版本

@@ -201,7 +201,8 @@ async def fetch_window(db: Session, conn: ApiConnection, *, since: str, before: 
         stats["pages"] += 1
         batch = advertiser_ingest.ingest_records(
             db, records=result.get("all_records") or [],
-            connection_id=conn.id, run_id=run.id if run else None)
+            connection_id=conn.id, run_id=run.id if run else None,
+            template_id=conn.template_code or advertiser_ingest.CJ_TEMPLATE_ID)
         for key in ("fetched", "inserted", "updated", "unchanged", "skipped"):
             stats[key] += int(batch.get(key) or 0)
         stats["warnings"].extend(batch.get("warnings") or [])
@@ -296,7 +297,8 @@ async def backfill(db: Session, conn: ApiConnection, *, days: Optional[int] = No
             summary["ok"] = False
             summary["errors"].append(res.get("error") or "分片拉取失败")
     summary["void_recalculated"] = advertiser_ingest.recalc_all_voids(
-        db, connection_id=conn.id)
+        db, connection_id=conn.id,
+        template_id=conn.template_code or advertiser_ingest.CJ_TEMPLATE_ID)
     _set_state(db, f"adv_backfill_{conn.id}", end.isoformat())
     db.commit()
     return summary

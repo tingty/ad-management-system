@@ -4481,7 +4481,8 @@ async def api_advertiser_fetch(cid: int, body: ApiTestIn, db: Session = Depends(
     run.fetched_count = len(records)
     try:
         stats = advertiser_ingest.ingest_records(
-            db, records=records, connection_id=cid, run_id=run.id)
+            db, records=records, connection_id=cid, run_id=run.id,
+            template_id=r.template_code or advertiser_ingest.CJ_TEMPLATE_ID)
     except Exception as exc:
         run.status = "failed"
         run.error = str(exc)[:500]
