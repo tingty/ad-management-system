@@ -30,8 +30,11 @@ from sqlalchemy.orm import Session
 from models import ImitateAnalysisScript
 from creative_tasks import _now, _vision_model_cfg
 
-FRAMEWORK_VERSION = "imitate-analysis/1.0"
+FRAMEWORK_VERSION = "imitate-analysis/1.1"
 A_KEYS = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10")
+# E03：抽帧预算硬上限。场景变化 / 开场 / 转场邻域加密后仍不突破，控制视觉模型成本。
+FRAME_BUDGET = 12
+SCENE_DETECT_CAP = 6
 
 
 def _uid(prefix: str = "") -> str:
@@ -67,6 +70,75 @@ def dominant_colors(jpeg_bytes: bytes, top_n: int = 6) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# E03 抽帧：场景变化检测 + 开场 / 转场邻域加密，仍受统一帧预算约束
+# ---------------------------------------------------------------------------
+def detect_scene_times(path: str, duration: float, cap: int = SCENE_DETECT_CAP) -> list[float]:
+    """用 ffmpeg scene score 找真实场景切换点；拿不到就返回空列表，不臆造转场。"""
+    if not path or duration <= 0:
+        return []
+    try:
+        import subprocess
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        filt = "select='gt(scene,0.3)',showinfo"
+        proc = subprocess.run(
+            [exe, "-hide_banner", "-loglevel", "info", "-i", path,
+             "-vf", filt, "-an", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=60)
+        text = proc.stderr or ""
+    except Exception:
+        return []
+    out: list[float] = []
+    for m in re.finditer(r"pts_time:([0-9]+(?:\.[0-9]+)?)", text):
+        try:
+            t = float(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        if 0.05 < t < duration and all(abs(t - x) > 0.3 for x in out):
+            out.append(round(t, 2))
+        if len(out) >= max(0, cap):
+            break
+    return sorted(out)
+
+
+def sample_frame_times(duration: float, scene_times=None, cap: int = FRAME_BUDGET) -> list[float]:
+    """按优先级挑选抽帧时码：开场 > 真实场景切换 > 均匀锚点邻域 > 普通均匀点。
+
+    返回严格递增的秒数列表，数量不超过 cap；预算不足时先丢普通均匀点，不丢开场证据。
+    """
+    if duration <= 0:
+        return []
+    cap = max(2, min(int(cap or FRAME_BUDGET), FRAME_BUDGET))
+    scenes = sorted({round(float(t), 2) for t in (scene_times or [])
+                     if isinstance(t, (int, float)) and 0 < float(t) < duration})
+    n = 6 if duration > 6 else max(2, int(duration))
+    uniform = [round(duration * i / max(1, n - 1), 2) for i in range(n)]
+    candidates: dict[float, int] = {}
+
+    def add(t: float, priority: int) -> None:
+        t = round(max(0.0, min(float(t), duration)), 2)
+        candidates[t] = min(candidates.get(t, 99), priority)
+
+    add(0.0, 0)
+    for t, p in ((0.5, 1), (1.0, 1), (2.0, 1), (3.0, 1)):
+        if t < duration:
+            add(t, p)
+    for t in scenes:
+        add(t, 2)
+        add(t - 0.2, 3)
+        add(t + 0.2, 3)
+    # 均匀锚点两侧各取一个邻域帧，对应「产品展示 / 转场前后加密」的可见窗口。
+    for t in uniform[1:-1]:
+        add(t, 4)
+        add(t - 0.3, 5)
+        add(t + 0.3, 5)
+    for t in uniform:
+        add(t, 6)
+    chosen = sorted(sorted(candidates, key=lambda t: (candidates[t], t))[:cap])
+    return chosen
+
+
+# ---------------------------------------------------------------------------
 # A1–A10 结构化 prompt：要求严格 JSON、不编造、颜色用 #RRGGBB 估值
 # ---------------------------------------------------------------------------
 _ANALYSIS_SYSTEM = """你是专业广告投放视频的解构分析师。只依据提供的抽帧画面、OCR 文字、6 维摘要、元数据与取色结果，按固定维度逐镜拆解，输出严格 JSON，不解释、不 Markdown、不编造看不到的事实。
@@ -78,10 +150,10 @@ A4 逐镜镜头表：{shots:[{index,tc_start,tc_end,duration,shot_size,camera,sh
 A5 运动轨迹：{per_shot:[{index,subject_path,camera_path,element_speed}]}
 A6 色彩光影：{primary,secondary,accent,color_temp,saturation,contrast,tone,light_type,light_direction,light_change}（颜色必须是 #RRGGBB 估值，参考输入取色结果）
 A7 商业信息：{brand, copy, sales, promotion, occurrences:[{type,text,tc,position}], subtitle_style, voiceover_transcript, speech_rate}
-A8 音频：{bgm_style, beat_points, sfx_points, voice_pause_stress}
+A8 音频：{bgm_style, beat_points, sfx_points, voice_pause_stress, analysis_status, reason}（本次输入没有真实音频转写/节拍检测，analysis_status 必须写 unavailable，不得从画面臆造声音）
 A9 合规标记：{promise_numbers:[], absolute_terms:[], unverified_claims:[], needs_evidence:[]}
-A10 可模仿结论：{why_effective:[3-5 条字符串]}
-要求：A4/A5 尽量逐镜具象到时码与运镜；看不到的一律标 unverified，A9 只做标记不输出承诺性数字本身。"""
+A10 可模仿结论：{why_effective:[3-5 条字符串], hypothesis_notice, evidence_map:[{section,claim,evidence_tc,confidence,transferable}], hypotheses:[{claim,evidence_tc,confidence,transferable}]}（why_effective 与 hypotheses 都是创意假设，不是转化效果结论；每条必须带可见画面的时码与可信度）
+要求：A4/A5 尽量逐镜具象到时码与运镜；看不到的一律标 unverified，A9 只做标记不输出承诺性数字本身；evidence_tc 只能引用输入中真实存在的抽帧时码。"""
 
 _ANALYSIS_USER_TMPL = """请分析这条参考视频并输出 A1..A10 的完整 JSON。
 
@@ -90,7 +162,9 @@ _ANALYSIS_USER_TMPL = """请分析这条参考视频并输出 A1..A10 的完整 
 【真实 OCR 文字】{ocr}
 【现有 6 维解构摘要】{dims}
 【抽帧图像】共 {n} 帧，按时码顺序：{times}
-（以下按顺序附带每帧图像，请结合画面归纳；只描述可见事实。）
+【抽帧策略说明】{sampling}
+【音频输入】未提供真实音频转写或节拍检测，A8 必须标 unavailable
+（以下按顺序附带每帧图像，请结合画面归纳；只描述可见事实。A10 每条结论都要引用时码并标为创意假设。）
 """
 
 
@@ -129,10 +203,12 @@ def _normalize_script(data: dict) -> dict:
                "occurrences": [], "subtitle_style": "", "voiceover_transcript": "",
                "speech_rate": ""},
         "A8": {"bgm_style": "", "beat_points": [], "sfx_points": [],
-               "voice_pause_stress": ""},
+               "voice_pause_stress": "", "analysis_status": "unavailable",
+               "reason": "未提供真实音频转写或节拍检测，不从画面臆造声音"},
         "A9": {"promise_numbers": [], "absolute_terms": [], "unverified_claims": [],
                "needs_evidence": []},
-        "A10": {"why_effective": []},
+        "A10": {"why_effective": [], "hypothesis_notice": "创意假设，不是转化效果结论",
+                "evidence_map": [], "hypotheses": []},
     }
     out = {}
     for k in A_KEYS:
@@ -146,6 +222,41 @@ def _normalize_script(data: dict) -> dict:
     return out
 
 
+def _evidence_entries(value, valid_times: list[float]) -> list[dict]:
+    """A10 证据条目归一：时码只能来自真实抽帧；可信度分档；可迁移性默认否。"""
+    out: list[dict] = []
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, dict):
+            continue
+        claim = _one_line(item.get("claim") or item.get("why") or "")
+        if not claim:
+            continue
+        tc_raw = str(item.get("evidence_tc") or item.get("tc") or "").strip()
+        matched = ""
+        for t in valid_times:
+            if tc_raw and (tc_raw in str(t) or str(t) in tc_raw):
+                matched = str(t)
+                break
+        confidence = str(item.get("confidence") or "").strip().lower()
+        if confidence not in ("low", "medium", "high"):
+            confidence = "low"
+        out.append({
+            "claim": claim[:400],
+            "evidence_tc": matched or "unverified",
+            "confidence": confidence,
+            "transferable": bool(item.get("transferable")) if matched else False,
+            "is_hypothesis": True,
+            "source": "visual_frames_only",
+        })
+        if len(out) >= 10:
+            break
+    return out
+
+
+def _one_line(value) -> str:
+    return " ".join(str(value or "").split())
+
+
 # ---------------------------------------------------------------------------
 # 缓存：同 owner + file_hash + analyzed 命中即复用（换模型不误用旧脚本）
 # ---------------------------------------------------------------------------
@@ -155,7 +266,7 @@ def current_analysis_model(db) -> str:
 
 
 def cached_script(db: Session, owner_id: int | None, file_hash: str,
-                  model: str = "") -> Optional[dict]:
+                  model: str = "", evidence_version: str = "") -> Optional[dict]:
     if not file_hash:
         return None
     q = (db.query(ImitateAnalysisScript)
@@ -169,6 +280,9 @@ def cached_script(db: Session, owner_id: int | None, file_hash: str,
     meta = row.meta_json or {}
     if model and meta.get("model") and meta.get("model") != model:
         return None  # 换过模型，旧脚本不可信
+    # V4.167/E03：生产入口只复用同证据版本脚本；旧缓存没有时码/可信度字段，不冒充新证据。
+    if evidence_version and meta.get("framework_version") != evidence_version:
+        return None
     return {"script_id": row.script_id, "script_json": row.script_json,
             "meta_json": meta, "cached": True}
 
@@ -251,7 +365,8 @@ async def analyze_and_store(db: Session, job, *, model_cfg: Optional[dict] = Non
     model = str((cfg or {}).get("model") or "")
 
     # 缓存复用：同 hash 命中 analyzed 直接返回，不调用模型、不产生 token
-    hit = cached_script(db, getattr(job, "owner_id", None), file_hash, model)
+    hit = cached_script(db, getattr(job, "owner_id", None), file_hash, model,
+                        evidence_version=FRAMEWORK_VERSION)
     if hit:
         return {"status": "ok", **hit}
 
@@ -259,12 +374,15 @@ async def analyze_and_store(db: Session, job, *, model_cfg: Optional[dict] = Non
         return {"status": "unavailable", "reason": "analysis 视觉模型未配置或不可用"}
 
     duration = float(req.get("duration_sec") or 0)
-    # 逐镜采样：按时长均匀取 6 个点（<=24 上限），比首/中/尾更利于 A4/A5 逐镜具象
-    n = 6 if duration > 6 else max(2, int(duration) if duration > 0 else 3)
-    times = [round(duration * i / max(1, n - 1), 2) for i in range(n)] if duration > 0 else []
+    # V4.167/E03：均匀 6 帧 → 场景变化检测 + 开场 / 转场邻域加密，仍受 FRAME_BUDGET 约束。
+    scene_times = detect_scene_times(file_path, duration)
+    times = sample_frame_times(duration, scene_times)
+    sampling_note = ("开场 4 点 + 真实场景切换 %d 点（含前后邻域）+ 均匀锚点；上限 %d 帧"
+                     % (len(scene_times), FRAME_BUDGET))
     try:
         import video_vision_audit as vva
-        frames, finfo = vva.extract_frames(file_path, duration, count=n, times=times or None)
+        frames, finfo = vva.extract_frames(file_path, duration,
+                                           count=max(len(times), 2), times=times or None)
     except Exception as e:
         return {"status": "unavailable", "reason": "抽帧失败：" + type(e).__name__}
     if not frames:
@@ -304,12 +422,24 @@ async def analyze_and_store(db: Session, job, *, model_cfg: Optional[dict] = Non
         dims=dims_summary or "（无）",
         n=len(frames),
         times=finfo.get("times") or times,
+        sampling=sampling_note,
     )
     data, reason = await _summarize(frames, user_text, cfg)
     if not data:
         return {"status": "unavailable", "reason": reason or "视觉归纳无结果"}
 
     script = _normalize_script(data)
+    # E03：音频无真实输入时强制标未知；A10 结论统一降级为带时码的创意假设。
+    frame_times = [float(t) for t in (finfo.get("times") or times) if isinstance(t, (int, float))]
+    a10 = script["A10"]
+    a10["hypothesis_notice"] = "创意假设，不是转化效果结论；原片有效不等于能提升新产品转化"
+    if not a10.get("hypotheses"):
+        a10["hypotheses"] = [{"claim": x} for x in a10.get("why_effective") or []]
+    a10["hypotheses"] = _evidence_entries(a10["hypotheses"], frame_times)
+    a10["evidence_map"] = _evidence_entries(a10.get("evidence_map"), frame_times)
+    a10["why_effective"] = [h["claim"] for h in a10["hypotheses"][:5]]
+    script["A8"]["analysis_status"] = "unavailable"
+    script["A8"]["reason"] = "未提供真实音频转写或节拍检测，不从画面臆造声音"
     # A6 颜色若模型未给十六进制，用真实取色结果兜底（不臆造）
     if colors.get("status") == "ok" and colors.get("colors"):
         c = colors["colors"]
@@ -332,6 +462,10 @@ async def analyze_and_store(db: Session, job, *, model_cfg: Optional[dict] = Non
         "source_url": req.get("source_url") or "",
         "frames": len(frames),
         "times": finfo.get("times") or times,
+        "sample_strategy": sampling_note,
+        "scene_change_times": scene_times,
+        "audio_analysis_status": "unavailable",
+        "evidence_version": FRAMEWORK_VERSION,
         "colors": colors,
         "ocr_status": "ok" if ocr_texts else "unavailable",
         "analyzed_at": datetime.utcnow().isoformat() + "Z",

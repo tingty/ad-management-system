@@ -26,9 +26,10 @@ from prompt_contract import build_prompt_contract, render_video_contract_block
 from media_spec_library import video_target as spec_video_target
 
 import imitate_creation_script as ics
+from imitate_creative_brief import validate_migration
 
 # 桥接前的合规闸门：创作脚本 C7 的 blocking_issues 必须为空（确认时已校验，这里二次确认）
-BRIDGE_VERSION = "imitate-render/1.1"
+BRIDGE_VERSION = "imitate-render/1.2"
 
 
 def build_render_snapshot(db: Session, job) -> dict:
@@ -64,6 +65,13 @@ def build_render_snapshot(db: Session, job) -> dict:
     blocking = list(c7.get("blocking_issues") or [])
     if blocking:
         return {"status": "blocked", "reason": "创作脚本合规闸门未通过：" + "、".join(blocking[:5])}
+    # V4.167/E01：新脚本带 brief 状态字段时二次校验；产品事实不足不允许出片。
+    if "product_brief_status" in c7 and str(c7.get("product_brief_status") or "") != "ready":
+        return {"status": "blocked", "reason": "目标产品简报信息不足，请补充产品事实后重新生成脚本"}
+    fidelity = str(c2.get("fidelity") or "")
+    if (c2.get("fidelity_rules") and
+            validate_migration(script, fidelity)):
+        return {"status": "blocked", "reason": "创作脚本不满足已选模仿档位的结构规则，请修改脚本后重新确认"}
 
     # ---- 分析脚本 A1–A10（证据契约 / 词典来源）----
     aid = str(res.get("analysis_script_id") or "")
@@ -178,6 +186,22 @@ def build_render_snapshot(db: Session, job) -> dict:
             style_bits.append(f"{key}={val}")
     if style_bits:
         parts.append("风格约束：" + "；".join(style_bits))
+    # V4.167/E01–E03：产品事实边界、档位规则与迁移计划都要进入真实提示词。
+    boundary = str(c7.get("product_claim_boundary") or "")
+    if boundary:
+        parts.append("产品事实边界：" + boundary)
+    migration = c2.get("migration_plan") or {}
+    if isinstance(migration, dict):
+        bits = [f"{k}={migration[k]}" for k in ("keep", "change", "prove", "action")
+                if str(migration.get(k) or "").strip()]
+        if bits:
+            parts.append("创意迁移计划：" + "；".join(bits))
+    rules = c2.get("fidelity_rules") or {}
+    if isinstance(rules, dict) and rules:
+        parts.append(f"模仿档位 {fidelity}：保留={rules.get('keep') or ''}；改变={rules.get('change') or ''}")
+    direction = str(req.get("creative_direction") or c7.get("creative_direction_note") or "").strip()
+    if direction:
+        parts.append("用户创作要求：" + direction[:600])
     seg = []
     for s in plan["shots"]:
         line = "[%s] %s" % (s.get("t") or "", s.get("visual") or "")
@@ -218,6 +242,13 @@ def build_render_snapshot(db: Session, job) -> dict:
         "target_duration_sec": duration,
         "shot_timeline": timeline,
         "style_constraints": style_bits,
+        # V4.167：迁移计划与产品边界随出片冻结，便于回放这次生成依据。
+        "fidelity": fidelity,
+        "fidelity_rules": c2.get("fidelity_rules") or {},
+        "migration_plan": c2.get("migration_plan") or {},
+        "product_brief_status": str(c7.get("product_brief_status") or "needs_input"),
+        "product_claim_boundary": boundary,
+        "creative_direction": direction,
         "capability_notes": ("整片 prompt 提交；未实现逐镜拼接 / 负向提示 / 首帧图生视频 / 配音，"
                              "不作为已生效能力宣传"),
     }

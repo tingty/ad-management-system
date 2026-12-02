@@ -46,7 +46,8 @@ class TestDataSnapshotV4165(unittest.TestCase):
             self.assertIn(f'"{key}"', self.video)
 
     def test_03_create_endpoint_maps_spec_error(self):
-        self.assertIn('"blocked": "spec_invalid"', self.router)
+        # V4.167/E01：路由按异常标记区分 spec_invalid 与 brief_incomplete。
+        self.assertIn('getattr(e, "blocked", "spec_invalid")', self.router)
 
     def test_04_spec_conflict_is_explained(self):
         self.assertIn('"blocked": "spec_conflict"', self.router)
@@ -59,7 +60,8 @@ class TestDataSnapshotV4165(unittest.TestCase):
 
     def test_06_cache_key_includes_model(self):
         self.assertIn("def current_analysis_model(db) -> str:", self.analysis)
-        self.assertIn("str(req.get(\"file_hash\") or \"\"), ias.current_analysis_model(db))", self.router)
+        # V4.167/E03：缓存键同时纳入模型与证据版本，旧分析不被新证据口径复用。
+        self.assertIn("evidence_version=ias.FRAMEWORK_VERSION", self.router)
 
     def test_07_list_scripts_read_independently(self):
         self.assertIn('payload = row.script_json if key == "analysis_script_json" else row.creation_json',
@@ -103,7 +105,9 @@ class TestBehaviorV4165(unittest.TestCase):
         user = SimpleNamespace(id=1, username="u")
         out = imitate_video.create_task(
             db, user, source_snapshot={"file": "x.mp4"},
-            options={"target_spec_id": specs[0]["spec_id"], "auto_pipeline": True},
+            options={"target_spec_id": specs[0]["spec_id"], "auto_pipeline": True,
+                     "product_brief": {"product_url": "https://example.com/p",
+                                       "selling_points": ["真实卖点"]}},
             rights_ack=True)
         req = captured["job"].request_json
         self.assertEqual(req["target_spec_id"], specs[0]["spec_id"])

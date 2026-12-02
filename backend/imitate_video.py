@@ -196,6 +196,11 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
         if not platform:
             raise ValueError("请选择目标投放平台与版位规格")
         spec_snapshot = {"target_platform": platform[:64]}
+    # V4.167/E01：目标产品事实与用户创作方向建单时冻结；原片只提供创作机制。
+    # 简报缺产品身份 / 主推卖点时拒绝建单，不生成「看起来能用但没有产品证据」的任务。
+    from imitate_creative_brief import require_brief
+    brief = require_brief(opt.get("product_brief"))
+    creative_direction = str(opt.get("creative_direction") or "").strip()[:2000]
     req = {
         **snap,
         "name": snap.get("name") or "模仿创作视频",
@@ -205,6 +210,14 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
         "target_duration_sec": opt.get("target_duration_sec") or "",
         "structure_fidelity": (opt.get("structure_fidelity") or "medium")[:16],
         "language": (opt.get("language") or "")[:32],
+        "product_brief": brief,
+        "creative_direction": creative_direction,
+        # 原片只作为创作机制来源；具体产品事实一律以 product_brief 为准。
+        "reference_analysis": {
+            "source": "reference_video",
+            "scope": "creative_mechanism_only",
+            "analysis_script_id": "",   # 分析落库后由 result_json 的同一 id 追踪
+        },
         # V4.154：一次提交后自动串联「分析 → 创作脚本 → 待确认」。
         # 仅作为任务标记；不设置任何 provider 字段，worker 分析/创作分支均不计费。
         "auto_pipeline": bool(opt.get("auto_pipeline")),
@@ -275,6 +288,11 @@ def _task_view(j: GenerationJob) -> dict:
         "duration_sec": req.get("duration_sec"),
         "rights_ack": bool(req.get("rights_ack")),
         "target_spec_id": req.get("target_spec_id") or "",
+        # V4.167/E01：产品简报状态随任务事实下发，前端不自行推断
+        "product_brief_status": (req.get("product_brief") or {}).get("status") or "needs_input",
+        "product_brief_missing": (req.get("product_brief") or {}).get("missing") or [],
+        "creative_direction": req.get("creative_direction") or "",
+        "reference_analysis_scope": (req.get("reference_analysis") or {}).get("scope") or "",
         "analysis_script_id": res.get("analysis_script_id") or "",
         "analysis_cached": bool(res.get("analysis_cached")),
         # V4.148：创作脚本/确认闸门事实，前端只展示不自行推断

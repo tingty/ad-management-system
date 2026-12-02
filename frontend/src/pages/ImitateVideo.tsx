@@ -15,6 +15,8 @@
  *         不再对每条任务各渲染一份五阶段进度条与折叠面板。
  * V4.164（F01–F03）：链接来源串行获取建任务；render 补空 JSON body；确认后出片失败
  *         保留 creation_confirmed 状态并可「继续出片」，错误按真实闸门原因分类展示。
+ * V4.167（E01–E03）：原输入卡内折叠「推广产品与创作要求」；产品事实与原片创作机制分离；
+ *         模仿档位转成可验证规则；场景加密抽帧的结论带时码 / 可信度 / 创意假设标识。
  *
  * 业务逻辑保持不变；本版只改 UI 结构与样式。
  */
@@ -139,6 +141,15 @@ export default function ImitateVideo() {
   const [targetSpecId, setTargetSpecId] = useState('')
   const [structureFidelity, setStructureFidelity] = useState('high')
   const [language, setLanguage] = useState('')   // 空值 = 跟随原片
+  // V4.167/E01：产品事实与创作方向独立于原片分析，缺省为空，缺事实时不建任务。
+  const [productUrl, setProductUrl] = useState('')
+  const [productAnalysis, setProductAnalysis] = useState('')
+  const [productSelling, setProductSelling] = useState('')
+  const [productAudience, setProductAudience] = useState('')
+  const [productGoal, setProductGoal] = useState('')
+  const [creativeDirection, setCreativeDirection] = useState('')
+  const [productImages, setProductImages] = useState<string[]>([])
+  const [analyzingProduct, setAnalyzingProduct] = useState(false)
   const [creating, setCreating] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
@@ -489,9 +500,67 @@ export default function ImitateVideo() {
     }
   }
 
+  // V4.167/E01：产品身份 + 主推卖点是事实底线；缺一项就地补，不建无产品证据的任务。
+  const buildBrief = () => {
+    const sellingPoints = productSelling.split(/[\n；;]+/).map(s => s.trim()).filter(Boolean)
+    const brief = {
+      product_url: productUrl.trim(),
+      product_analysis: productAnalysis.trim(),
+      selling_points: sellingPoints,
+      audience: productAudience.trim(),
+      conversion_goal: productGoal.trim(),
+      images: productImages,
+      analysis_source: productAnalysis.trim() ? 'manual_or_landing' : '',
+    }
+    const missing: string[] = []
+    if (!brief.product_url && !brief.product_analysis) missing.push('产品链接或已有产品分析')
+    if (!sellingPoints.length) missing.push('主推卖点')
+    return { brief, missing }
+  }
+
+  // V4.167/E01：复用既有落地页分析；回退 / Mock 结果不冒充产品事实。
+  const analyzeProduct = async () => {
+    if (!productUrl.trim()) { setMsg({ kind: 'err', text: '请先填写产品链接' }); return }
+    setAnalyzingProduct(true); setMsg(null)
+    try {
+      const a: any = await api.landingAnalysis({ url: productUrl.trim() })
+      if (a?.source !== 'llm' || a?.model_info?.fallback) {
+        setMsg({ kind: 'err', text: '产品分析未通过真实模型（返回本地/Mock 结果），请填写已有产品分析文本' })
+        return
+      }
+      setProductAnalysis(JSON.stringify(a, null, 2).slice(0, 6000))
+      if (!productAudience.trim() && a?.audience) setProductAudience(String(a.audience).slice(0, 300))
+      const advantages = Array.isArray(a?.advantages) ? a.advantages : []
+      if (!productSelling.trim() && advantages.length) {
+        setProductSelling(advantages.filter((x: any) => typeof x === 'string').join('；'))
+      }
+      setMsg({ kind: 'ok', text: '产品分析完成：已填入事实摘要，请核对主推卖点后提交' })
+    } catch (e: any) {
+      setMsg({ kind: 'err', text: e?.message || '产品链接分析失败' })
+    } finally {
+      setAnalyzingProduct(false)
+    }
+  }
+
+  const uploadProductImage = async (file: File) => {
+    setMsg(null)
+    try {
+      const r = await api.uploadAsset(file)
+      setProductImages(prev => [...prev, r.path || r.url].filter(Boolean).slice(0, 6))
+      setMsg({ kind: 'ok', text: `已上传产品参考图：${file.name}` })
+    } catch (e: any) {
+      setMsg({ kind: 'err', text: e?.message || '产品参考图上传失败' })
+    }
+  }
+
   const createJob = async () => {
     if (!rightsAck) { setMsg({ kind: 'err', text: '请勾选权利声明' }); return }
     if (!targetSpecId) { setMsg({ kind: 'err', text: '请选择目标投放规格' }); return }
+    const { brief, missing } = buildBrief()
+    if (missing.length) {
+      setMsg({ kind: 'err', text: `目标产品信息不足，已停在待补充状态：${missing.join('、')}` })
+      return
+    }
     setCreating(true)
     setMsg(null)
     try {
@@ -520,9 +589,12 @@ export default function ImitateVideo() {
           target_aspect_ratio: (spec?.aspect_ratios || [])[0] || '',
           structure_fidelity: structureFidelity,
           language: language.trim() || '跟随原片',
+          product_brief: brief,
+          creative_direction: creativeDirection.trim(),
+          reference_analysis: { source: 'reference_video', scope: 'creative_mechanism_only' },
         },
       })
-      setMsg({ kind: 'ok', text: `任务已提交：${r.job_id}，系统正在自动解析原视频并生成脚本（本步不产生费用）` })
+      setMsg({ kind: 'ok', text: `任务已提交：${r.job_id}，尚未提交视频渲染费用；原片分析与文本策划可能产生模型 token 费用` })
       setSource(null)
       setTaskName(''); setUrl(''); setRightsAck(false)
       if (fileRef.current) fileRef.current.value = ''
@@ -629,6 +701,59 @@ export default function ImitateVideo() {
             </UiFormRow>
           </div>
 
+          {/* V4.167/E01：不新增页面，只在原输入卡内折叠展开产品简报区。 */}
+          <details className="ui-script-details" id="iv-product-brief">
+            <summary>推广产品与创作要求（产品链接/分析 + 主推卖点必填）</summary>
+            <div className="ui-form">
+              <UiFormRow label="产品链接" htmlFor="iv-product-url"
+                hint="填写落地页可点「分析产品链接」复用既有落地页分析；本地/Mock 结果不会被当作产品事实。">
+                <UiInput id="iv-product-url" value={productUrl}
+                  onChange={e => setProductUrl(e.target.value)} placeholder="https://…" />
+              </UiFormRow>
+              <UiActionRow>
+                <UiButton block disabled={!productUrl.trim() || analyzingProduct}
+                  onClick={() => void analyzeProduct()}>
+                  {analyzingProduct ? '分析中…' : '分析产品链接'}
+                </UiButton>
+              </UiActionRow>
+              <UiFormRow label="已有产品分析 / 事实摘要" htmlFor="iv-product-analysis"
+                hint="可粘贴已有产品分析 JSON 或文字。产品功能、外观、价格与承诺只从这里取，不从原片迁移。">
+                <UiTextarea id="iv-product-analysis" rows={4} value={productAnalysis}
+                  onChange={e => setProductAnalysis(e.target.value)}
+                  placeholder="可点击上方按钮自动填入，也可直接粘贴" />
+              </UiFormRow>
+              <UiFormRow label="主推卖点" htmlFor="iv-product-selling"
+                hint="一行一个，可用分号分隔；至少填写一项。">
+                <UiTextarea id="iv-product-selling" rows={3} value={productSelling}
+                  onChange={e => setProductSelling(e.target.value)}
+                  placeholder="例如：可折叠收纳；无需外接电源" />
+              </UiFormRow>
+              <div className="ui-form-grid">
+                <UiFormRow label="目标人群" htmlFor="iv-product-audience">
+                  <UiInput id="iv-product-audience" value={productAudience}
+                    onChange={e => setProductAudience(e.target.value)} placeholder="选填" />
+                </UiFormRow>
+                <UiFormRow label="转化目标" htmlFor="iv-product-goal">
+                  <UiInput id="iv-product-goal" value={productGoal}
+                    onChange={e => setProductGoal(e.target.value)} placeholder="选填，例：安装 / 注册 / 加购" />
+                </UiFormRow>
+              </div>
+              <UiFormRow label="自由创作要求" htmlFor="iv-direction">
+                <UiTextarea id="iv-direction" rows={3} value={creativeDirection}
+                  onChange={e => setCreativeDirection(e.target.value)}
+                  placeholder="例如：减少夸张运镜，强调真实使用场景" />
+              </UiFormRow>
+              <UiFormRow label="产品图 / 应用截图（可选）"
+                hint="上传到既有素材存储，仅作为创作参考；不会自动上屏成文字或 logo。">
+                <UiInput type="file" className="ui-file" accept="image/*"
+                  onChange={e => { const f = e.target.files?.[0]; if (f) void uploadProductImage(f) }} />
+                {productImages.length > 0 && (
+                  <div className="ui-field-hint">已上传 {productImages.length} 张参考图，随任务简报留痕。</div>
+                )}
+              </UiFormRow>
+            </div>
+          </details>
+
           <UiActionRow>
             {/* V4.164/F01：填了有效链接即可提交，获取在 createJob 内串行完成 */}
             <UiButton variant="primary" block
@@ -685,6 +810,10 @@ export default function ImitateVideo() {
                   <span className="ui-badge on">{STATUS_LABEL[t.status] || t.status}</span>
                   <span className="ui-badge">来源：{sourceLabel(t.source)}</span>
                   <span className="ui-badge">当前：{t.workflow_label || (t.stage ? (STAGE_LABEL[t.stage] || t.stage) : '—')}</span>
+                  {/* V4.167/E01：产品事实来源与模仿档位随任务事实下发，不靠前端推断 */}
+                  {t.product_brief_status && (
+                    <span className="ui-badge">产品简报：{t.product_brief_status === 'ready' ? '已提供' : '待补充'}</span>
+                  )}
                 </div>
 
                 {/* V4.157 / 需求2：五阶段工作流进度（服务端 stage/status 唯一推导） */}
@@ -715,6 +844,13 @@ export default function ImitateVideo() {
                         </div>
                       ) : (
                         <div className="ui-empty">分析拆解尚未生成</div>
+                      )}
+                      {/* V4.167/E03：结论是创意假设，音频未真实分析时明确标未知 */}
+                      {t.analysis_script_json?.A10 && (
+                        <div className="ui-field-hint">
+                          {String(t.analysis_script_json.A10.hypothesis_notice || '为什么有效为创意假设，不是转化效果结论')}
+                          {' · '}音频：{String(t.analysis_script_json.A8?.analysis_status || 'unavailable')}
+                        </div>
                       )}
                     </div>
                   </details>

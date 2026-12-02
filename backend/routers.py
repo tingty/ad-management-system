@@ -4815,7 +4815,9 @@ async def api_imitate_create_job(body: dict,
             db, user, source_snapshot=snap,
             options=body.get("options") or {}, rights_ack=rights_ack)
     except ValueError as e:
-        raise HTTPException(422, detail={"message": str(e), "blocked": "spec_invalid"})
+        # V4.167/E01：产品简报事实不足与规格非法分开返回，前端可给出可操作的补充提示。
+        blocked = getattr(e, "blocked", "spec_invalid")
+        raise HTTPException(422, detail={"message": str(e), "blocked": blocked})
     _audit(db, user, "imitate_job_create", job["job_id"],
            {"file_hash": snap.get("file_hash"), "source": snap.get("source")})
     return {"status": "ok", **job, "source": snap}
@@ -4886,7 +4888,8 @@ async def api_imitate_analyze(job_id: str,
     req = job.request_json or {}
     # V4.165/F05：缓存键纳入当前 analysis 模型版本，换模型不误用旧脚本。
     hit = ias.cached_script(db, getattr(user, "id", None),
-                            str(req.get("file_hash") or ""), ias.current_analysis_model(db))
+                            str(req.get("file_hash") or ""), ias.current_analysis_model(db),
+                            evidence_version=ias.FRAMEWORK_VERSION)
     if hit:
         job.stage, job.status = "analysis_ready", "queued"
         job.progress = 30

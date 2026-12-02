@@ -161,7 +161,8 @@ class TestAnalyzeFlow(unittest.TestCase):
         db.add(ImitateAnalysisScript(script_id="s_cached", owner_id=3,
                                      file_hash="hash123", status="analyzed",
                                      script_json=_full_script(),
-                                     meta_json={"model": "vision-real"}))
+                                     meta_json={"model": "vision-real",
+                                                "framework_version": ias.FRAMEWORK_VERSION}))
         db.commit()
         p1, p2, p3 = self._patch_pipeline()
         with p1, p2, p3, mock.patch("httpx.AsyncClient.post",

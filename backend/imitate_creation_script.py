@@ -26,8 +26,12 @@ from sqlalchemy.orm import Session
 
 from models import ImitateAnalysisScript
 from providers import get_llm_with_info, finalize_invocation
+from imitate_creative_brief import (
+    fidelity_rules, migration_plan, normalize_product_brief, product_claim_issues,
+    shot_structure_role, validate_migration,
+)
 
-FRAMEWORK_VERSION = "imitate-creation/1.0"
+FRAMEWORK_VERSION = "imitate-creation/1.1"
 C_KEYS = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8")
 C_LABELS = {
     "C1": "目标规格", "C2": "结构方案", "C3": "逐镜生成指令", "C4": "风格方案",
@@ -235,8 +239,8 @@ def _base_shots(analysis: dict, fidelity: str) -> list[dict]:
             "transition": shot.get("transition") or "",
             "first_frame_ref": "",
             "keep": True,
-            "structure_role": "逐镜保留" if fidelity == "high" else (
-                "保留钩子/CTA" if fidelity == "medium" and i in (1, len(src) or 1) else "叙事骨架"),
+            # V4.167/E02：档位不是标签，逐镜结构角色由同一套规则生成，供确认闸门复核。
+            "structure_role": shot_structure_role(fidelity, index=i, total=len(src) or 1),
         })
     return out
 
@@ -323,6 +327,10 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
     fidelity = str(req.get("structure_fidelity") or c2in.get("fidelity") or "medium")[:16]
     if fidelity not in ("high", "medium", "low"):
         fidelity = "medium"
+    rules = fidelity_rules(fidelity)
+    # 兼容直接调用 normalize_creation 的测试 / 历史数据：这里同样走一次归一化。
+    brief = normalize_product_brief(req.get("product_brief")) if "product_brief" in req else None
+    plan = migration_plan(fidelity, brief, analysis)
     shots = _as_list(c3in.get("shots"))
     if not shots:
         shots = _base_shots(analysis, fidelity)
@@ -333,7 +341,8 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
                 "index": i, "tc_start": "", "tc_end": "", "duration": "",
                 "visual_prompt": "", "negative_prompt": "画面零文字、零 logo、零水印、零价格标签",
                 "shot_size": "", "camera": "", "movement_path": "", "transition": "",
-                "first_frame_ref": "", "keep": True, "structure_role": "叙事骨架",
+                "first_frame_ref": "", "keep": True,
+                "structure_role": shot_structure_role(fidelity, index=i, total=len(shots)),
             }, s))
         norm = [s for s in norm if s.get("keep", True)]
         for i, s in enumerate(norm, start=1):
@@ -355,6 +364,9 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
         }, spec),
         "C2": _merge_dict({
             "fidelity": fidelity,
+            # V4.167/E02–E03：规则与迁移计划是 C2 的一部分，模型输出不能覆盖为另一个档位。
+            "fidelity_rules": rules,
+            "migration_plan": plan,
             "hook": "", "cta": "", "retention_note": "",
             "shots": [{"index": s.get("index"), "duration": s.get("duration"),
                        "structure_role": s.get("structure_role")} for s in shots],
@@ -380,6 +392,10 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
             "removed_claims": [], "absolute_terms": [], "evidence_refs": [],
             "promise_number_action": "承诺数字与绝对化用语默认剔除，需人工核实后方可补充",
             "blocking_issues": [],
+            # V4.167/E01：产品事实边界由代码冻结，模型不得替新产品编造承诺。
+            "product_brief_status": str((brief or {}).get("status") or "needs_input"),
+            "product_claim_boundary": plan["source_boundary"],
+            "creative_direction_note": str(req.get("creative_direction") or "")[:1000],
         }, c7in),
         "C8": {
             "idempotency_key": _s((meta or {}).get("idempotency_key")),
@@ -391,8 +407,17 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
         },
     }
     out["C2"]["fidelity"] = fidelity
+    # 档位规则、迁移计划、产品事实边界均由代码冻结，不采信模型覆盖值。
+    out["C2"]["fidelity_rules"] = rules
+    out["C2"]["migration_plan"] = plan
+    out["C7"]["product_brief_status"] = str((brief or {}).get("status") or "needs_input")
+    out["C7"]["product_claim_boundary"] = plan["source_boundary"]
     out["C1"] = _merge_dict(out["C1"], spec)  # 规格由代码冻结，模型不能改写
     out["C7"]["blocking_issues"] = _compliance_issues(out, analysis, spec)
+    if brief is not None:
+        for issue in product_claim_issues(out, brief, analysis):
+            if issue not in out["C7"]["blocking_issues"]:
+                out["C7"]["blocking_issues"].append(issue)
     return {k: out[k] for k in C_KEYS}
 
 
@@ -409,6 +434,8 @@ def validate_for_confirm(script: dict) -> list[str]:
         issues.append("NO_COST_ESTIMATE")
     for x in ((script.get("C7") or {}).get("blocking_issues") or []):
         issues.append(str(x))
+    # V4.167/E02：档位规则不满足时退回脚本，不允许只改 fidelity 标签蒙混过关。
+    issues.extend(validate_migration(script, str((script.get("C2") or {}).get("fidelity") or "")))
     return issues
 
 
@@ -418,23 +445,25 @@ def validate_for_confirm(script: dict) -> list[str]:
 _CREATION_SYSTEM = """你是专业广告视频的再创作策划。只依据提供的分析脚本 A1–A10、目标投放规格与用户选项，输出严格 JSON，不解释、不 Markdown、不编造原片没有的事实。
 顶层键必须完整包含 C1..C8：
 C1 {spec_id,platform,ad_product,target_aspect,target_size,duration_min,duration_max,verification}
-C2 {fidelity,hook,cta,retention_note,shots:[{index,duration,structure_role}]}
+C2 {fidelity,fidelity_rules,migration_plan:{keep,change,prove,action,verify},hook,cta,retention_note,shots:[{index,duration,structure_role}]}
 C3 {shots:[{index,tc_start,tc_end,duration,visual_prompt,negative_prompt,shot_size,camera,movement_path,transition,first_frame_ref,keep}]}
 C4 {primary,secondary,accent,tone,light_type,brand_color_correction,style_note}
 C5 {toggles:{brand,copy,sales,promotion},items:[{type,original,rewritten,retain,reason}],not_verbatim_statement}
 C6 {subtitles:[{text,duration_sec,style}],voiceover_text,voiceover_note,subtitle_style}
 C7 {removed_claims,absolute_terms,evidence_refs,promise_number_action}
 C8 {estimated_cost,model_usage,shot_count,spec_id}
-硬要求：1) C1/C8 的规格与成本字段由系统代码冻结，模型只需回显；2) C3 逐镜必须具体可执行，visual_prompt 不写任何文字/logo/水印/价格；3) C5 保留项必须改写，不得与 original 相同，不新增未核实事实；4) A9 标记的承诺数字、绝对化用语、未核实声明一律不写进 C5/C6；5) C2.fidelity 必须等于用户选项；6) C6 口播只给改写文案，不做 TTS；7) 删镜用 keep=false，排序用 index。"""
+硬要求：1) C1/C8 的规格与成本字段由系统代码冻结，模型只需回显；2) C3 逐镜必须具体可执行，visual_prompt 不写任何文字/logo/水印/价格；3) C5 保留项必须改写，不得与 original 相同，不新增未核实事实；4) A9 标记的承诺数字、绝对化用语、未核实声明一律不写进 C5/C6；5) C2.fidelity 必须等于用户选项；6) C6 口播只给改写文案，不做 TTS；7) 删镜用 keep=false，排序用 index；8) 原片只提供创作机制，产品功能/外观/价格/承诺只取自目标产品简报，原片品牌促销与效果承诺不得迁移；9) C2.migration_plan 必须写清保留、改变、如何证明目标产品价值、期待什么行动；10) A10 的「为什么有效」是创意假设，不是转化结论。"""
 
 _CREATION_USER_TMPL = """请基于以下证据生成完整创作脚本 C1–C8 的 JSON。
 
 【分析脚本 A1–A10】{analysis}
 【冻结目标规格 C1】{spec}
 【用户创作选项】{options}
-【结构保持度】{fidelity}
+【结构保持度与可执行规则】{fidelity}
+【目标产品简报（唯一产品事实来源）】{brief}
+【用户自由创作要求】{direction}
 
-再次强调：模仿方法论，不复制原片品牌、具体文案、销售说辞与促销数字；保留项必须改写并标注不逐字复制。
+再次强调：模仿方法论，不复制原片品牌、具体文案、销售说辞与促销数字；保留项必须改写并标注不逐字复制。产品信息缺失时写「待补充」，不得从原片推断。
 """
 
 
@@ -513,7 +542,9 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
         return {"status": "unavailable", "reason": spec_reason or "目标规格不可用"}
     opts = dict(req.get("creation_options") or {})
     cache_key = _digest({"v": FRAMEWORK_VERSION, "analysis": analysis,
-                         "spec": spec, "options": opts, "fidelity": req.get("structure_fidelity")})
+                         "spec": spec, "options": opts, "fidelity": req.get("structure_fidelity"),
+                         "brief": req.get("product_brief"),
+                         "direction": req.get("creative_direction")})
     existing = row.creation_json or {}
     emeta = existing.get("meta_json") or {}
     if emeta.get("cache_key") == cache_key and existing.get("script_json"):
@@ -529,7 +560,9 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
         analysis=json.dumps(analysis, ensure_ascii=False)[:9000],
         spec=json.dumps(spec, ensure_ascii=False),
         options=json.dumps(opts, ensure_ascii=False),
-        fidelity=str(req.get("structure_fidelity") or "medium"),
+        fidelity=json.dumps(fidelity_rules(req.get("structure_fidelity")), ensure_ascii=False),
+        brief=json.dumps(req.get("product_brief") or {}, ensure_ascii=False)[:4000],
+        direction=str(req.get("creative_direction") or "")[:1000] or "（无）",
     )
     data, reason, info = await _summarize(_CREATION_SYSTEM, user_text, llm_pair)
     if not data:
@@ -548,6 +581,11 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
         "fallback": False,
         "generated_at": datetime.utcnow().isoformat() + "Z",
         "target_spec_id": str(spec.get("spec_id") or ""),
+        # V4.167：简报状态与档位规则版本随脚本冻结，出片时二次核对。
+        "product_brief_status": (
+            normalize_product_brief(req.get("product_brief")).get("status")
+            if "product_brief" in req else "needs_input"),
+        "fidelity_rules_version": "imitate-brief/1.0",
     }
     out = _write_creation(db, row, script=script, meta=meta, status="ready")
     return {**out, "status": "ok", "cached": False}

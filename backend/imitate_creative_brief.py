@@ -1,0 +1,251 @@
+# -*- coding: utf-8 -*-
+"""V4.167 · 模仿创作视频：产品简报 / 模仿等级规则 / 创意迁移计划。
+
+三件事都是纯函数，不碰数据库、不调用模型、不提交付费任务：
+
+- E01：把「目标产品简报」与「用户创作要求」归一化并判缺；原片分析只提供创作机制，
+  产品事实必须来自简报或既有产品分析，未核实承诺不得从原片迁移。
+- E02：把 high/medium/low 从提示词标签变成可验证的保留 / 改变 / 验证规则，
+  不满足档位时由确认闸门退回脚本，不只是改 fidelity 字段。
+- E03：在 C2 既有结构内写入迁移计划（保留什么、改变什么、如何证明价值、期待什么行动），
+  与 A10 的创意假设一一对应，不新增页面与脚本段落。
+"""
+from __future__ import annotations
+
+import copy
+import re
+from typing import Optional
+
+FRAMEWORK_VERSION = "imitate-brief/1.0"
+LEVELS = ("high", "medium", "low")
+
+# E01：产品身份 + 至少一个主推卖点是「事实充分」的最低门槛。
+# 目标人群 / 转化目标缺失记为提醒，不阻断建单；绝不从原片品牌促销反推补齐。
+REQUIRED_HINTS = {
+    "identity": "请填写产品链接或已有产品分析",
+    "selling_points": "请填写至少一个主推卖点",
+}
+
+
+class BriefIncomplete(ValueError):
+    """产品简报事实不足：带 blocked 标记供路由返回可解释的 422。"""
+
+    blocked = "brief_incomplete"
+
+
+def _text(value) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _text_list(value, limit: int = 8) -> list[str]:
+    if isinstance(value, str):
+        parts = re.split(r"[\n；;]+", value)
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        parts = []
+    out: list[str] = []
+    for p in parts:
+        s = _text(p)
+        if s and s not in out:
+            out.append(s[:300])
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _safe_path(value) -> str:
+    """产品实物图只保留本地 /files 相对路径或 http(s) 链接，不接受任意本地绝对路径。"""
+    s = _text(value)
+    if s.startswith("/files/") and ".." not in s:
+        return s[:1024]
+    if re.match(r"^https?://", s, re.I):
+        return s[:1024]
+    return ""
+
+
+def normalize_product_brief(value) -> dict:
+    """把前端简报归一化为固定结构；不编造产品事实，只搬运用户已给内容。"""
+    src = value if isinstance(value, dict) else {}
+    images = [_safe_path(x) for x in (src.get("images") or [])]
+    brief = {
+        "product_url": _text(src.get("product_url"))[:1024],
+        "product_analysis": _text(src.get("product_analysis"))[:6000],
+        "selling_points": _text_list(src.get("selling_points")),
+        "audience": _text(src.get("audience"))[:300],
+        "conversion_goal": _text(src.get("conversion_goal"))[:300],
+        "images": [x for x in images if x][:6],
+        "analysis_source": _text(src.get("analysis_source"))[:64],
+        "version": FRAMEWORK_VERSION,
+    }
+    brief["missing"] = brief_missing(brief)
+    brief["warnings"] = brief_warnings(brief)
+    brief["status"] = "ready" if not brief["missing"] else "needs_input"
+    return brief
+
+
+def brief_missing(brief: dict) -> list[str]:
+    if not isinstance(brief, dict):
+        return list(REQUIRED_HINTS.values())
+    missing: list[str] = []
+    if not (_text(brief.get("product_url")) or _text(brief.get("product_analysis"))):
+        missing.append(REQUIRED_HINTS["identity"])
+    if not _text_list(brief.get("selling_points")):
+        missing.append(REQUIRED_HINTS["selling_points"])
+    return missing
+
+
+def brief_warnings(brief: dict) -> list[str]:
+    out: list[str] = []
+    if not _text(brief.get("audience")):
+        out.append("未指定目标人群，创作时按规格默认受众处理，不臆测具体画像")
+    if not _text(brief.get("conversion_goal")):
+        out.append("未指定转化目标，收尾只保留通用行动意图")
+    return out
+
+
+def require_brief(value) -> dict:
+    brief = normalize_product_brief(value)
+    if brief["missing"]:
+        raise BriefIncomplete("目标产品简报信息不足：" + "；".join(brief["missing"]))
+    return brief
+
+
+# ---------------------------------------------------------------------------
+# E02：模仿等级 = 可验证的结构约束，不是一句提示词
+# ---------------------------------------------------------------------------
+_RULES: dict[str, dict] = {
+    "high": {
+        "keep": "保留原片逐镜功能、顺序与节奏；替换产品、场景与表达，不机械逐帧复制",
+        "change": "产品身份、场景、人物与画面表达全部换成目标产品证据",
+        "verify": "镜头数与逐镜时间轴必须与脚本一致；不得删镜后仍标高档位",
+        "shot_policy": "all_shots", "allow_reorder": False, "shot_count_min": 2,
+        "structure_role": "逐镜保留",
+    },
+    "medium": {
+        "keep": "保留开场机制、主要证明顺序与收尾意图；允许重排镜头",
+        "change": "证明素材、场景与表达换成目标产品证据，可合并或拆分中间镜头",
+        "verify": "至少保留开场与收尾两个功能位，证明顺序可解释",
+        "shot_policy": "hook_proof_cta", "allow_reorder": True, "shot_count_min": 2,
+        "structure_role": "保留钩子/CTA",
+    },
+    "low": {
+        "keep": "仅保留创意机制或叙事骨架",
+        "change": "角色、场景、视觉表达与证据链全部重新设计",
+        "verify": "必须有独立的新机制说明，不得逐镜复刻原片",
+        "shot_policy": "mechanism_only", "allow_reorder": True, "shot_count_min": 2,
+        "structure_role": "叙事骨架",
+    },
+}
+
+
+def fidelity_rules(level: str) -> dict:
+    key = str(level or "").strip().lower()
+    if key not in LEVELS:
+        key = "medium"
+    return copy.deepcopy(_RULES[key])
+
+
+def shot_structure_role(level: str, *, index: int, total: int) -> str:
+    rules = fidelity_rules(level)
+    if rules["shot_policy"] == "all_shots":
+        return rules["structure_role"]
+    if rules["shot_policy"] == "hook_proof_cta" and index in (1, max(1, total)):
+        return rules["structure_role"]
+    return rules["structure_role"]
+
+
+def validate_migration(script: dict, level: str) -> list[str]:
+    """档位结构校验：只对 V4.167 新脚本（带 fidelity_rules）生效，老脚本保持兼容。
+
+    返回空列表表示满足档位；非空时由 confirm / render 退回脚本，不允许只改标签放行。
+    """
+    if not isinstance(script, dict):
+        return ["FIDELITY_SCRIPT_NOT_OBJECT"]
+    c2 = script.get("C2") or {}
+    rules = c2.get("fidelity_rules")
+    if not isinstance(rules, dict):
+        return []  # V4.166 及更早脚本没有规则字段，沿用原确认契约
+    expected = fidelity_rules(level)
+    issues: list[str] = []
+    if str(rules.get("shot_policy") or "") != expected["shot_policy"]:
+        issues.append("FIDELITY_LEVEL_MISMATCH")
+    plan = c2.get("migration_plan") or {}
+    if not isinstance(plan, dict):
+        issues.append("MIGRATION_PLAN_MISSING")
+    else:
+        for key in ("keep", "change", "prove", "action"):
+            if not _text(plan.get(key)):
+                issues.append("MIGRATION_PLAN_INCOMPLETE:" + key)
+    shots = [s for s in ((script.get("C3") or {}).get("shots") or [])
+             if isinstance(s, dict) and s.get("keep") is not False]
+    if len(shots) < int(expected["shot_count_min"]):
+        issues.append("FIDELITY_TOO_FEW_SHOTS")
+    roles = [str(s.get("structure_role") or "") for s in shots]
+    if expected["shot_policy"] == "all_shots" and any(r != expected["structure_role"] for r in roles):
+        issues.append("FIDELITY_HIGH_SHOTS_CHANGED")
+    if expected["shot_policy"] == "hook_proof_cta" and (
+            not roles or expected["structure_role"] not in (roles[0], roles[-1])):
+        issues.append("FIDELITY_HOOK_OR_CTA_MISSING")
+    if expected["shot_policy"] == "mechanism_only" and any(
+            r == _RULES["high"]["structure_role"] for r in roles):
+        issues.append("FIDELITY_LOW_STILL_COPYING_SHOTS")
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# E03：迁移计划（写在既有 C2 内）与产品事实边界
+# ---------------------------------------------------------------------------
+def migration_plan(level: str, brief: Optional[dict], analysis: Optional[dict] = None) -> dict:
+    rules = fidelity_rules(level)
+    b = brief if isinstance(brief, dict) else {}
+    ready = str(b.get("status") or "") == "ready"
+    product = (
+        _text(b.get("product_analysis"))[:160]
+        or "、".join(_text_list(b.get("selling_points"), 3))
+        or _text(b.get("product_url"))
+    )
+    audience = _text(b.get("audience")) or "未指定目标人群（不臆测）"
+    goal = _text(b.get("conversion_goal")) or "未指定转化目标（只保留通用行动意图）"
+    a10 = (analysis or {}).get("A10") or {}
+    hypotheses = [h for h in (a10.get("hypotheses") or []) if isinstance(h, dict)]
+    mechanism = "；".join(_text(h.get("claim")) for h in hypotheses[:2] if _text(h.get("claim")))
+    return {
+        "status": "ready" if ready else "needs_input",
+        "level": level,
+        "keep": rules["keep"] + (f"；原片创意机制：{mechanism}" if mechanism else ""),
+        "change": rules["change"],
+        "prove": (("用目标产品证据展示：" + product) if product
+                  else "目标产品证据不足，待补充后才能写价值展示"),
+        "action": ("面向" + audience + "收口：" + goal),
+        "verify": rules["verify"],
+        "source_boundary": "产品功能、外观、价格与承诺只取自目标产品简报；原片商业信息不得迁移",
+        "hypothesis_notice": "原片「为什么有效」为创意假设，不是转化效果结论",
+    }
+
+
+def product_claim_issues(script: dict, brief: Optional[dict], analysis: Optional[dict] = None) -> list[str]:
+    """简报缺失 / 把原片商业信息直接写成目标产品承诺时阻断确认与出片。
+
+    只在任务确实带 product_brief 时启用；V4.166 及更早任务保持原口径。
+    """
+    b = brief if isinstance(brief, dict) else {}
+    out: list[str] = []
+    if str(b.get("status") or "") != "ready":
+        out.append("PRODUCT_BRIEF_INCOMPLETE")
+        return out
+    evidence = "\n".join([
+        _text(b.get("product_analysis")),
+        " ".join(_text_list(b.get("selling_points"))),
+        _text(b.get("audience")), _text(b.get("conversion_goal")),
+    ])
+    for item in ((script.get("C5") or {}).get("items") or []):
+        if not isinstance(item, dict) or not item.get("retain"):
+            continue
+        original = _text(item.get("original"))
+        rewritten = _text(item.get("rewritten"))
+        # 只拦截「原片商业信息原样搬进新片」；已改写且带新证据的表达不阻断。
+        if len(original) >= 4 and original in rewritten and original not in evidence:
+            out.append("PRODUCT_CLAIM_UNVERIFIED")
+            break
+    return out

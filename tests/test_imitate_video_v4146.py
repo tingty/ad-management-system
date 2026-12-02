@@ -165,7 +165,10 @@ class TestTaskCreationSafety(unittest.TestCase):
         snap = {"name": "参考片", "file": "/files/a.mp4", "source": "url",
                 "file_hash": "abc", "duration_sec": 18.0, "aspect_ratio": "1:1"}
         r = iv.create_task(db, self.user, source_snapshot=snap,
-                           options={"target_platform": "TikTok"}, rights_ack=True)
+                           options={"target_platform": "TikTok",
+                                    "product_brief": {"product_url": "https://example.com/p",
+                                                      "selling_points": ["真实卖点"]}},
+                           rights_ack=True)
         job = db.query(GenerationJob).filter_by(job_id=r["job_id"]).first()
         self.assertIsNotNone(job)
         self.assertEqual(job.kind, "imitate_video")

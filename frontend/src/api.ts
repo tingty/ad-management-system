@@ -1780,6 +1780,11 @@ export interface ImitateTask {
   duration_sec?: number | null
   rights_ack?: boolean
   target_spec_id?: string
+  /* V4.167/E01：产品简报与创作方向是任务事实，服务端冻结后下发 */
+  product_brief_status?: string
+  product_brief_missing?: string[]
+  creative_direction?: string
+  reference_analysis_scope?: string
   analysis_script_id?: string
   analysis_cached?: boolean
   creation_script_id?: string
