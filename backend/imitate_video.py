@@ -196,10 +196,11 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
         if not platform:
             raise ValueError("请选择目标投放平台与版位规格")
         spec_snapshot = {"target_platform": platform[:64]}
-    # V4.167/E01：目标产品事实与用户创作方向建单时冻结；原片只提供创作机制。
-    # 简报缺产品身份 / 主推卖点时拒绝建单，不生成「看起来能用但没有产品证据」的任务。
-    from imitate_creative_brief import require_brief
-    brief = require_brief(opt.get("product_brief"))
+    # V4.169：产品简报改为完全可选。V4.167 曾在建单时强制 require_brief，
+    # 导致「上传参考视频 → 提交并自动分析」（本阶段不需要产品事实）被误拦 422。
+    # 现在只做归一化冻结：填了就冻结并校验事实边界，没填则允许纯结构模仿并如实标注。
+    from imitate_creative_brief import normalize_product_brief
+    brief = normalize_product_brief(opt.get("product_brief"))
     creative_direction = str(opt.get("creative_direction") or "").strip()[:2000]
     req = {
         **snap,

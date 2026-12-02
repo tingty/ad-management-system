@@ -489,6 +489,10 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
     out["C2"]["fidelity_rules"] = rules
     out["C2"]["migration_plan"] = plan
     out["C7"]["product_brief_status"] = str((brief or {}).get("status") or "needs_input")
+    # V4.169：记录用户是否主动提供产品事实，供出片闸门区分「填了但不足」与「纯结构模仿」。
+    _b = brief or {}
+    _declared = bool(_b.get("product_url") or _b.get("product_analysis") or _b.get("selling_points"))
+    out["C7"]["product_brief_declared"] = "user_provided" if _declared else "none"
     out["C7"]["product_claim_boundary"] = plan["source_boundary"]
     out["C1"] = _merge_dict(out["C1"], spec)  # 规格由代码冻结，模型不能改写
     out["C7"]["blocking_issues"] = _compliance_issues(out, analysis, spec)
@@ -676,6 +680,11 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
         "product_brief_status": (
             normalize_product_brief(req.get("product_brief")).get("status")
             if "product_brief" in req else "needs_input"),
+        # V4.169：简报是否由用户主动提供（纯结构模仿 vs 事实驱动创作）随脚本留痕。
+        "product_brief_declared": (
+            "user_provided" if any((req.get("product_brief") or {}).get(k)
+                                   for k in ("product_url", "product_analysis", "selling_points"))
+            else "none"),
         "fidelity_rules_version": "imitate-brief/1.0",
     }
     out = _write_creation(db, row, script=script, meta=meta, status="ready")

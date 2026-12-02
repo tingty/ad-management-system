@@ -65,9 +65,12 @@ def build_render_snapshot(db: Session, job) -> dict:
     blocking = list(c7.get("blocking_issues") or [])
     if blocking:
         return {"status": "blocked", "reason": "创作脚本合规闸门未通过：" + "、".join(blocking[:5])}
-    # V4.167/E01：新脚本带 brief 状态字段时二次校验；产品事实不足不允许出片。
-    if "product_brief_status" in c7 and str(c7.get("product_brief_status") or "") != "ready":
-        return {"status": "blocked", "reason": "目标产品简报信息不足，请补充产品事实后重新生成脚本"}
+    # V4.169：产品简报完全可选。只有「用户主动提供了产品事实但不足」才拦截出片，
+    # 避免纯结构模仿（未填简报）被误拦；未填时如实标注为无产品证据的纯结构演绎。
+    brief_status = str(c7.get("product_brief_status") or "")
+    brief_declared = str(c7.get("product_brief_declared") or "")
+    if brief_status and brief_status != "ready" and brief_declared == "user_provided":
+        return {"status": "blocked", "reason": "已填写的产品简报信息不足，请补充产品或清空后按纯结构模仿出片"}
     fidelity = str(c2.get("fidelity") or "")
     if (c2.get("fidelity_rules") and
             validate_migration(script, fidelity)):

@@ -17,6 +17,8 @@
  *         保留 creation_confirmed 状态并可「继续出片」，错误按真实闸门原因分类展示。
  * V4.167（E01–E03）：原输入卡内折叠「推广产品与创作要求」；产品事实与原片创作机制分离；
  *         模仿档位转成可验证规则；场景加密抽帧的结论带时码 / 可信度 / 创意假设标识。
+ * V4.169：产品简报改为完全可选。上传参考视频即可「提交并自动分析」；填写简报仅用于
+ *         提高新产品事实准确度，未填时按纯结构模仿出片并如实标注，不再拦截建任务。
  *
  * 业务逻辑保持不变；本版只改 UI 结构与样式。
  */
@@ -500,7 +502,7 @@ export default function ImitateVideo() {
     }
   }
 
-  // V4.167/E01：产品身份 + 主推卖点是事实底线；缺一项就地补，不建无产品证据的任务。
+  // V4.169：产品简报完全可选。填了才冻结事实，没填则按纯结构模仿，不阻断建任务。
   const buildBrief = () => {
     const sellingPoints = productSelling.split(/[\n；;]+/).map(s => s.trim()).filter(Boolean)
     const brief = {
@@ -512,10 +514,7 @@ export default function ImitateVideo() {
       images: productImages,
       analysis_source: productAnalysis.trim() ? 'manual_or_landing' : '',
     }
-    const missing: string[] = []
-    if (!brief.product_url && !brief.product_analysis) missing.push('产品链接或已有产品分析')
-    if (!sellingPoints.length) missing.push('主推卖点')
-    return { brief, missing }
+    return { brief }
   }
 
   // V4.167/E01：复用既有落地页分析；回退 / Mock 结果不冒充产品事实。
@@ -556,11 +555,7 @@ export default function ImitateVideo() {
   const createJob = async () => {
     if (!rightsAck) { setMsg({ kind: 'err', text: '请勾选权利声明' }); return }
     if (!targetSpecId) { setMsg({ kind: 'err', text: '请选择目标投放规格' }); return }
-    const { brief, missing } = buildBrief()
-    if (missing.length) {
-      setMsg({ kind: 'err', text: `目标产品信息不足，已停在待补充状态：${missing.join('、')}` })
-      return
-    }
+    const { brief } = buildBrief()
     setCreating(true)
     setMsg(null)
     try {
@@ -701,12 +696,16 @@ export default function ImitateVideo() {
             </UiFormRow>
           </div>
 
-          {/* V4.167/E01：不新增页面，只在原输入卡内折叠展开产品简报区。 */}
+          {/* V4.169：产品简报改为选填；不填也能提交并自动分析，仅影响新产品事实准确度。 */}
           <details className="ui-script-details" id="iv-product-brief">
-            <summary>推广产品与创作要求（产品链接/分析 + 主推卖点必填）</summary>
+            <summary>推广产品与创作要求（选填 · 填写可提高产品准确度）</summary>
             <div className="ui-form">
+              <div className="ui-field-hint">
+                不填写也能提交并自动分析原片：系统会按纯结构模仿创作，如实标注「无产品事实来源」。
+                填写产品链接/卖点后，新视频的功能、价格与承诺只取自简报，不会迁移原片商业信息。
+              </div>
               <UiFormRow label="产品链接" htmlFor="iv-product-url"
-                hint="填写落地页可点「分析产品链接」复用既有落地页分析；本地/Mock 结果不会被当作产品事实。">
+                hint="选填。填写落地页可点「分析产品链接」复用既有落地页分析；本地/Mock 结果不会被当作产品事实。">
                 <UiInput id="iv-product-url" value={productUrl}
                   onChange={e => setProductUrl(e.target.value)} placeholder="https://…" />
               </UiFormRow>
@@ -723,7 +722,7 @@ export default function ImitateVideo() {
                   placeholder="可点击上方按钮自动填入，也可直接粘贴" />
               </UiFormRow>
               <UiFormRow label="主推卖点" htmlFor="iv-product-selling"
-                hint="一行一个，可用分号分隔；至少填写一项。">
+                hint="选填。一行一个，可用分号分隔；填写后新视频只使用这些已确认卖点。">
                 <UiTextarea id="iv-product-selling" rows={3} value={productSelling}
                   onChange={e => setProductSelling(e.target.value)}
                   placeholder="例如：可折叠收纳；无需外接电源" />

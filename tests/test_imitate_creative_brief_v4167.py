@@ -170,14 +170,17 @@ class TestTaskAndScriptContract(unittest.TestCase):
         db.close()
 
     def test_09_create_task_rejects_incomplete_brief(self):
+        # V4.169：产品简报改为完全可选，空简报也能建单（原 V4.167 断言「拒绝建单」已过时）。
+        # 产品准确度的防线保留在创作脚本事实边界与出片闸门，不再前置到建任务阶段。
         import imitate_video as iv
         db = self.Session()
-        with self.assertRaises(ValueError) as ctx:
-            iv.create_task(db, self.user, source_snapshot=self.snap,
+        r = iv.create_task(db, self.user, source_snapshot=self.snap,
                            options={"target_platform": "Meta", "product_brief": {}},
                            rights_ack=True)
-        self.assertEqual(getattr(ctx.exception, "blocked", ""), "brief_incomplete")
-        self.assertEqual(db.query(GenerationJob).count(), 0)
+        job = db.query(GenerationJob).filter_by(job_id=r["job_id"]).first()
+        self.assertIsNotNone(job)
+        self.assertEqual(db.query(GenerationJob).count(), 1)
+        self.assertEqual(job.request_json["product_brief"]["status"], "needs_input")
         db.close()
 
     def test_10_normalize_creation_freezes_rules_and_plan(self):

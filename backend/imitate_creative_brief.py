@@ -216,7 +216,7 @@ def migration_plan(level: str, brief: Optional[dict], analysis: Optional[dict] =
         "keep": rules["keep"] + (f"；原片创意机制：{mechanism}" if mechanism else ""),
         "change": rules["change"],
         "prove": (("用目标产品证据展示：" + product) if product
-                  else "目标产品证据不足，待补充后才能写价值展示"),
+                  else "未提供产品事实：按纯结构模仿展示原片的价值论证方式，不指向具体新产品收益承诺"),
         "action": ("面向" + audience + "收口：" + goal),
         "verify": rules["verify"],
         "source_boundary": "产品功能、外观、价格与承诺只取自目标产品简报；原片商业信息不得迁移",
@@ -225,15 +225,13 @@ def migration_plan(level: str, brief: Optional[dict], analysis: Optional[dict] =
 
 
 def product_claim_issues(script: dict, brief: Optional[dict], analysis: Optional[dict] = None) -> list[str]:
-    """简报缺失 / 把原片商业信息直接写成目标产品承诺时阻断确认与出片。
+    """把原片商业信息原样搬进新片时阻断确认与出片（品牌三防线，与简报是否填写无关）。
 
-    只在任务确实带 product_brief 时启用；V4.166 及更早任务保持原口径。
+    V4.169：产品简报完全可选，简报未填/未填全不再阻断（删除 PRODUCT_BRIEF_INCOMPLETE）。
+    但「不复制原片商业信息」是独立红线：即使纯结构模仿，C5 保留项也不得原样搬运。
     """
     b = brief if isinstance(brief, dict) else {}
     out: list[str] = []
-    if str(b.get("status") or "") != "ready":
-        out.append("PRODUCT_BRIEF_INCOMPLETE")
-        return out
     evidence = "\n".join([
         _text(b.get("product_analysis")),
         " ".join(_text_list(b.get("selling_points"))),
