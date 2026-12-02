@@ -150,3 +150,25 @@ export function UiCheckRow({
     </label>
   )
 }
+
+/** V4.157 / 需求1：单选组。原生 radio 只在共享层出现，页面不写原生表单标签。 */
+export function UiRadioRow({
+  name, options, value, onChange,
+}: {
+  name: string
+  options: { value: string; label: string }[]
+  value: string
+  onChange: (value: string) => void
+}) {
+  return (
+    <div className="ui-radio-row" role="radiogroup">
+      {options.map(opt => (
+        <label className="ui-radio-item" key={opt.value}>
+          <input type="radio" name={name} value={opt.value}
+            checked={value === opt.value} onChange={() => onChange(opt.value)} />
+          <span>{opt.label}</span>
+        </label>
+      ))}
+    </div>
+  )
+}

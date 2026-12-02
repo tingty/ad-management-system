@@ -22,7 +22,7 @@ import uuid
 
 from sqlalchemy.orm import Session
 
-from models import CreativeAssetSource, GenerationJob, User
+from models import CreativeAssetSource, GenerationJob, User, ImitateAnalysisScript
 from creative_tasks import VIDEO_KINDS
 
 # 模仿创作视频在 generation_jobs.kind 中的取值
@@ -205,9 +205,40 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
 # ---------------------------------------------------------------------------
 # 任务事实视图
 # ---------------------------------------------------------------------------
+# V4.157 / 需求2：五阶段工作流。阶段由服务端按 stage/status 唯一推导，前端不自行推断。
+_WORKFLOW_STEPS = ("原视频分析", "结果输出", "新视频脚本", "新视频创作", "创作完成")
+
+
+def _workflow_step(stage: str, res: dict) -> tuple[int, str]:
+    """返回 (当前阶段 1-5, 阶段名)。脚本是否就绪看 result_json 事实，不靠猜测。"""
+    has_analysis = bool(res.get("analysis_script_id"))
+    has_creation = bool(res.get("creation_script_id"))
+    if stage in ("completed",) or (res.get("assets") and stage == "completed"):
+        return 5, _WORKFLOW_STEPS[4]
+    if stage in ("submitting", "provider_pending", "downloading", "validating"):
+        return 4, _WORKFLOW_STEPS[3]
+    if stage in ("creation_confirmed", "awaiting_confirm", "creation_pending", "creation_unavailable"):
+        if has_creation or stage in ("awaiting_confirm", "creation_confirmed", "creation_unavailable"):
+            return 3, _WORKFLOW_STEPS[2]
+        return 3, _WORKFLOW_STEPS[2]
+    if stage in ("analysis_ready", "analysis_unavailable"):
+        if has_analysis or stage == "analysis_ready":
+            return 2, _WORKFLOW_STEPS[1]
+        return 2, _WORKFLOW_STEPS[1]
+    # source_acquiring / analysis_pending 及未知阶段都归到原视频分析
+    return 1, _WORKFLOW_STEPS[0]
+
+
 def _task_view(j: GenerationJob) -> dict:
     req = j.request_json or {}
     res = j.result_json or {}
+    step, step_label = _workflow_step(j.stage or "", res)
+    assets = [a for a in (res.get("assets") or []) if isinstance(a, dict)]
+    final_url = ""
+    for a in assets:
+        if a.get("url"):
+            final_url = str(a["url"])
+            break
     return {
         "job_id": j.job_id,
         "name": req.get("name") or req.get("source_name") or "",
@@ -228,19 +259,62 @@ def _task_view(j: GenerationJob) -> dict:
         "creation_cached": bool(res.get("creation_cached")),
         "creation_idempotency_key": res.get("creation_idempotency_key") or "",
         "creation_cost_estimate": res.get("creation_cost_estimate") or {},
+        # V4.157 / 需求2：五阶段工作流 + 成片信息
+        "workflow_step": step,
+        "workflow_label": step_label,
+        "render_status": res.get("render_status") or "",
+        "final_video_url": final_url,
+        "final_video_spec": {
+            "duration_sec": res.get("duration_sec") or 0,
+            "duration_source": res.get("duration_source") or "",
+            "aspect": str((res.get("spec_ref") or {}).get("target_aspect")
+                          or (req.get("target_aspect_ratio") or "")),
+            "delivery_status": res.get("delivery_status") or "",
+        },
+        "asset_ids": [str(a.get("asset_id") or "") for a in assets if a.get("asset_id")],
         "error_message": j.error_message or "",
+        "error_code": j.error_code or "",
+        "error_action": j.error_action or "",
         "created_at": j.created_at.isoformat() if j.created_at else "",
     }
 
 
 def list_tasks(db: Session, user: User) -> list[dict]:
-    """列出当前账号的模仿创作视频任务（只读，按创建时间倒序，owner 隔离）。"""
+    """列出当前账号的模仿创作视频任务（只读，按创建时间倒序，owner 隔离）。
+
+    V4.157 / 需求2：一次性带上分析脚本 A1–A10 与创作脚本 C1–C8 的 script_json，
+    供任务卡片内折叠展示，避免前端逐卡 N+1 请求。
+    """
     q = (db.query(GenerationJob)
          .filter(GenerationJob.kind == KIND)
          .order_by(GenerationJob.created_at.desc()))
     if getattr(user, "id", None) is not None:
         q = q.filter(GenerationJob.owner_id == user.id)
-    return [_task_view(j) for j in q.limit(200).all()]
+    jobs = q.limit(200).all()
+    views = [_task_view(j) for j in jobs]
+    # 按脚本 id 批量取脚本（owner 隔离），挂到对应任务视图
+    wanted = {}
+    for j, view in zip(jobs, views):
+        res = j.result_json or {}
+        for key, sid in (("analysis_script_json", res.get("analysis_script_id")),
+                         ("creation_script_json", res.get("creation_script_id"))):
+            if sid:
+                wanted.setdefault(str(sid), []).append((view, key))
+    if wanted:
+        try:
+            rows = (db.query(ImitateAnalysisScript)
+                    .filter(ImitateAnalysisScript.script_id.in_(list(wanted))).all())
+            by_sid = {r.script_id: r for r in rows}
+            for sid, targets in wanted.items():
+                row = by_sid.get(sid)
+                if not row:
+                    continue
+                payload = row.creation_json if "creation_script_json" in targets[0][1] else row.script_json
+                for view, key in targets:
+                    view[key] = (payload or {}).get("script_json") if isinstance(payload, dict) else None
+        except Exception:
+            pass  # 脚本读取失败不影响任务列表主体
+    return views
 
 
 def get_task(db: Session, user: User, job_id: str) -> GenerationJob | None:

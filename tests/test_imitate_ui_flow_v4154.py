@@ -24,8 +24,11 @@ class TestImitateUiV4154(unittest.TestCase):
         cls.tasks = _read("backend/creative_tasks.py")
 
     def test_01_source_toggle_and_defaults(self):
-        self.assertIn("UiButton block active={tab === 'url'}", self.page)
-        self.assertIn("UiButton block active={tab === 'upload'}", self.page)
+        # V4.157 / 需求1：来源二选一从分段按钮改为单选按钮（默认视频链接）。
+        self.assertIn("UiRadioRow", self.page)
+        self.assertIn("{ value: 'url', label: '视频链接' }", self.page)
+        self.assertIn("{ value: 'upload', label: '本地上传' }", self.page)
+        self.assertIn("useState<Tab>('url')", self.page)  # 默认视频链接
         self.assertIn("useState('high')", self.page)  # 类型默认高
         self.assertIn("跟随原片", self.page)          # 语言默认跟随原片
         self.assertIn("媒体平台", self.page)

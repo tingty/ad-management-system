@@ -5072,3 +5072,70 @@ async def api_imitate_confirm_creation(job_id: str, body: dict,
            {"script_id": out.get("script_id"),
             "idempotency_key": out.get("idempotency_key")})
     return out
+
+
+@router.post("/imitate-video/jobs/{job_id}/render")
+async def api_imitate_render(job_id: str, body: dict,
+                             db: Session = Depends(get_db),
+                             user: User = Depends(require_roles(*CAN_EDIT))):
+    """V4.157 / 需求2：确认后授权出片。
+
+    闸门：创作脚本必须已 confirm（幂等键存在）+ 视频模型配置就绪（422 硬门）。
+    通过后用 imitate_render 把 C1–C8 桥接成与手动出片同构的 prompt/meta，
+    写入 request_json 并置 stage=submitting 交 creative_tasks 成熟链路。
+    桥接失败一律 422 阻断，**不设置任何 provider 字段、不产生费用**。
+    confirm 端点本身不调用本端点，也不含任何付费字段（旧测试守约）。
+    """
+    import imitate_render
+    if not _imitate_creation_enabled(db):
+        raise HTTPException(409, "创作脚本模块已关闭")
+    job = imitate_video.get_task(db, user, job_id)
+    if not job:
+        raise HTTPException(404, "任务不存在或无权访问")
+    if job.stage != "creation_confirmed":
+        raise HTTPException(409, f"当前阶段（{job.stage}）不可出片，请先完成确认闸门")
+    # 视频模型硬门：未测试通过的视频配置直接 422，绝不提交供应商
+    cfg = _active_config(db, "video")
+    if not cfg or not getattr(cfg, "api_key", "") or not getattr(cfg, "base_url", "") or not getattr(cfg, "model", ""):
+        raise HTTPException(422, detail={
+            "message": "视频模型未就绪：请先在「系统设置 → 大模型配置」测试通过 video 用途",
+            "blocked": "model_not_ready"})
+    snap = imitate_render.build_render_snapshot(db, job)
+    if snap.get("status") != "ok":
+        raise HTTPException(422, detail={
+            "message": snap.get("reason") or "出片快照构造失败", "blocked": "render_blocked"})
+    body = body or {}
+    # 幂等键：优先复用创作脚本确认时的键，避免重复确认产生第二次收费
+    idem = str(snap.get("idempotency_key") or "")
+    req = dict(job.request_json or {})
+    key = f"u{int(job.owner_id or 0)}:v:{idem}" if idem else ""
+    if key:
+        old = db.query(GenerationJob).filter_by(idempotency_key=key).first()
+        if old and old.job_id != job.job_id:
+            # 同幂等键已出过片：直接返回原任务，不重复提交
+            return {"status": "ok", "idempotent": True, "job_id": old.job_id, "stage": old.stage}
+        job.idempotency_key = key
+    req["prompt"] = snap["prompt"]
+    req["meta"] = snap["meta"]
+    req["filename"] = f"imv_{int(job.owner_id or 0)}_{job_id}_{uuid.uuid4().hex[:8]}.mp4"
+    req["duration"] = snap["duration"]
+    req["aspect"] = snap["aspect"]
+    req["platform"] = snap["platform"]
+    job.request_json = req
+    res = dict(job.result_json or {})
+    res["render_status"] = "submitting"
+    job.result_json = res
+    job.provider_config_id = cfg.id
+    job.provider_model = getattr(cfg, "model", None)
+    # 确认后才置 next_poll_at → worker 才领取 → 才会进入 submitting 计费分支
+    from creative_tasks import _now as ct_now
+    job.stage = "submitting"
+    job.status = "queued"
+    job.next_poll_at = ct_now()
+    job.error_code = job.error_stage = job.error_message = job.error_action = None
+    job.updated_at = ct_now()
+    db.commit()
+    _audit(db, user, "imitate_render_submit", job_id,
+           {"script_id": snap.get("script_id"), "idempotency_key": idem,
+            "provider_config_id": cfg.id})
+    return {"status": "queued", "job_id": job_id, "stage": "submitting"}

@@ -1766,6 +1766,30 @@ export interface ImitateTask {
   creation_cost_estimate?: Record<string, any>
   error_message?: string
   created_at?: string
+  /* V4.157 / 需求2：五阶段工作流进度（服务端按 stage/status 推导，前端不自行推断） */
+  workflow_step?: number
+  workflow_label?: string
+  render_status?: string
+  final_video_url?: string
+  final_video_spec?: Record<string, any>
+  asset_ids?: string[]
+  error_code?: string
+  error_action?: string
+  /* V4.157：任务列表内折叠展示用的脚本文本（随列表一次下发，避免逐卡请求） */
+  analysis_script_json?: Record<string, any> | null
+  creation_script_json?: Record<string, any> | null
+}
+
+/** V4.157 / 需求1：从粘贴文本中自动截取第一个合法的 http(s) 视频直链。
+ *  支持前后环绕文字、引号、中文标点；保留 query；无匹配返回空串。 */
+export function extractVideoUrl(raw: string): string {
+  const text = (raw || '').trim()
+  if (!text) return ''
+  // 匹配 http/https 直链，遇到空白/引号/中文标点即止；保留 ?&=%#/+: 等 URL 合法字符
+  const m = text.match(/https?:\/\/[^\s"'“”‘’《》〈〉，。；！？、）)\]｝}]+/i)
+  if (!m) return ''
+  // 去掉尾部常见标点（正则已排除大部分，这里兜底去掉英文逗号/句点/分号）
+  return m[0].replace(/[,.;]+$/, '')
 }
 
 /* V4.147 · 模仿创作视频：分析脚本 A1–A10 */
@@ -1853,4 +1877,7 @@ export const imitateVideoApi = {
   confirmCreation: (jobId: string, feeAck: boolean) =>
     req<any>(`/api/imitate-video/jobs/${encodeURIComponent(jobId)}/confirm`,
       { method: 'POST', body: JSON.stringify({ fee_ack: feeAck }) }),
+  render: (jobId: string) =>
+    req<{ status: string; job_id: string; stage: string; idempotent?: boolean }>(
+      `/api/imitate-video/jobs/${encodeURIComponent(jobId)}/render`, { method: 'POST' }),
 }

@@ -16,11 +16,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   api, imitateVideoApi, ImitateTask, ImitateSource,
-  ImitateAnalysisScript, ImitateCreationScript, ImitateVideoSpec,
+  ImitateAnalysisScript, ImitateCreationScript, ImitateVideoSpec, extractVideoUrl,
 } from '../api'
 import {
   UiActionRow, UiButton, UiCard, UiCheckRow, UiFormRow, UiInput,
-  UiLinkButton, UiPanel, UiSelect, UiStack, UiTextarea,
+  UiLinkButton, UiPanel, UiRadioRow, UiSelect, UiStack, UiTextarea,
 } from '../ui'
 
 type Msg = { kind: 'ok' | 'err'; text: string }
@@ -48,6 +48,21 @@ const STAGE_LABEL: Record<string, string> = {
 const STATUS_LABEL: Record<string, string> = {
   queued: '排队中', running: '进行中', succeeded: '已完成',
   needs_attention: '需关注', failed: '失败', cancelled: '已取消',
+}
+
+/* V4.157 / 需求2：五阶段工作流定义。step 由服务端 task.workflow_step 下发，
+ * 前端只用它决定展示样式，不自行推断阶段（服务端是唯一事实）。 */
+const WORKFLOW_STEPS = ['原视频分析', '结果输出', '新视频脚本', '新视频创作', '创作完成']
+
+/** 阶段状态：done 已完成 / active 进行中 / pending 未开始 / error 异常。
+ *  step 为服务端下发的 1-5；status 决定异常态。 */
+function stepState(step: number, idx: number, status: string): 'done' | 'active' | 'pending' | 'error' {
+  const n = idx + 1
+  const bad = status === 'failed' || status === 'needs_attention' || status === 'cancelled'
+  if (n < step) return 'done'
+  if (n > step) return 'pending'
+  if (bad) return 'error'
+  return 'active'
 }
 
 const COMMERCIAL_LABELS: Record<string, string> = {
@@ -82,6 +97,20 @@ function ScriptDetails({ code, label, value }: { code: string; label: string; va
       <summary>{code} · {label}</summary>
       <pre>{JSON.stringify(value ?? {}, null, 2)}</pre>
     </details>
+  )
+}
+
+/** V4.157 / 需求2：五阶段工作流进度条。 */
+function WorkflowSteps({ step, status }: { step: number; status: string }) {
+  return (
+    <div className="ui-workflow">
+      {WORKFLOW_STEPS.map((label, idx) => (
+        <div className={`ui-workflow-step ${stepState(step, idx, status)}`} key={label}>
+          <span className="ui-workflow-dot">{stepState(step, idx, status) === 'done' ? '✓' : idx + 1}</span>
+          <span className="ui-workflow-label">{label}</span>
+        </div>
+      ))}
+    </div>
   )
 }
 
@@ -153,9 +182,12 @@ export default function ImitateVideo() {
       .catch(() => setSpecs([]))
   }, [])
 
-  // 自动轮询：分析/创作生成中的任务每 4 秒刷新，切页不中断、回到页面即可续看
+  // V4.157：轮询覆盖所有进行中阶段（含出片的 submitting~validating），
+  // 让五阶段工作流与成片进度自动刷新，切页不中断、回到页面即可续看。
+  const ACTIVE_STAGES = ['source_acquiring', 'analysis_pending', 'creation_pending',
+    'submitting', 'provider_pending', 'downloading', 'validating']
   useEffect(() => {
-    if (!items.some(t => t.stage === 'analysis_pending' || t.stage === 'creation_pending')) return
+    if (!items.some(t => ACTIVE_STAGES.includes(t.stage || ''))) return
     const id = window.setInterval(() => { void load() }, 4000)
     return () => window.clearInterval(id)
   }, [items, load])
@@ -331,10 +363,32 @@ export default function ImitateVideo() {
     setMsg(null)
     try {
       const r: any = await imitateVideoApi.confirmCreation(t.job_id, feeAck)
-      setMsg({ kind: 'ok', text: `创作脚本已确认；幂等键 ${r.idempotency_key || '—'}（本版不提交付费生成）` })
+      setMsg({ kind: 'ok', text: `创作脚本已确认；幂等键 ${r.idempotency_key || '—'}，随后自动授权出片…` })
       await load()
       if (!creationTask || creationTask.job_id !== t.job_id) await openCreation(t)
       else setCreation(c => c ? { ...c, status: 'confirmed', meta_json: { ...(c.meta_json || {}), idempotency_key: r.idempotency_key } } : c)
+    } catch (e: any) {
+      setMsg({ kind: 'err', text: e?.message || '确认失败' })
+    } finally {
+      setConfirmingId('')
+    }
+  }
+
+  /** V4.157：一次点击 = 确认闸门 + 授权出片（两段后端调用，闸门仍独立留痕）。 */
+  const confirmAndRender = async (t: ImitateTask) => {
+    setConfirmingId(t.job_id)
+    setMsg(null)
+    try {
+      const r: any = await imitateVideoApi.confirmCreation(t.job_id, feeAck)
+      try {
+        const rr: any = await imitateVideoApi.render(t.job_id)
+        setMsg({ kind: 'ok', text: rr.idempotent
+          ? `命中幂等，沿用原出片任务 ${rr.job_id}。`
+          : `已确认并授权出片（幂等键 ${r.idempotency_key || '—'}），后台开始逐镜生成，无需人工操作。` })
+      } catch (e: any) {
+        setMsg({ kind: 'err', text: `脚本已确认，但出片未启动：${e?.message || '视频模型未就绪'}。请在「系统设置 → 大模型配置」测试 video 用途后重试出片。` })
+      }
+      await load()
     } catch (e: any) {
       setMsg({ kind: 'err', text: e?.message || '确认失败' })
     } finally {
@@ -444,6 +498,13 @@ export default function ImitateVideo() {
     setMsg(null)
   }
 
+  // V4.157 / 需求1：粘贴即自动截取链接——去掉前后多余文字、引号、中文标点，
+  // 只保留第一个合法 http(s) 直链（含 query）。空串表示未识别到链接，保留原文供用户检查。
+  const onUrlChange = (raw: string) => {
+    const cleaned = extractVideoUrl(raw)
+    setUrl(cleaned || raw)
+  }
+
   return (
     <div className="ui-page">
       {msg && <div className={`ui-message ${msg.kind === 'err' ? 'err' : 'ok'}`}>{msg.text}</div>}
@@ -451,13 +512,12 @@ export default function ImitateVideo() {
       {/* ---- 新建任务：从上到下的单列表单 ---- */}
       <UiCard title="新建任务 · 源视频" subtitle="链接或上传专业投放视频，系统学习其创作结构后重新演绎。">
         <div className="ui-form">
-          {/* V4.154：二选一来源切换与名称同一行；字段两两成组，避免纵向过度拉长。 */}
+          {/* V4.157 / 需求1：参考来源改为单选按钮（视频链接默认选中）；字段两两成组。 */}
           <div className="ui-form-grid">
             <UiFormRow label="参考来源">
-              <UiActionRow inline className="ui-segmented">
-                <UiButton block active={tab === 'url'} onClick={() => switchTab('url')}>视频链接</UiButton>
-                <UiButton block active={tab === 'upload'} onClick={() => switchTab('upload')}>本地上传</UiButton>
-              </UiActionRow>
+              <UiRadioRow name="iv-source" value={tab}
+                options={[{ value: 'url', label: '视频链接' }, { value: 'upload', label: '本地上传' }]}
+                onChange={v => switchTab(v as Tab)} />
             </UiFormRow>
 
             <UiFormRow label="任务名称" htmlFor="iv-task-name">
@@ -467,8 +527,8 @@ export default function ImitateVideo() {
           </div>
 
           {tab === 'url' ? (
-            <UiFormRow label="视频直链" hint="仅支持 http/https 直链，文件不超过 200MB；获取后即可提交。">
-              <UiInput placeholder="粘贴视频直链" value={url} onChange={e => setUrl(e.target.value)} />
+            <UiFormRow label="视频直链" hint="粘贴带文字的分享内容会自动截取其中的 http/https 链接；仅支持直链，文件不超过 200MB。">
+              <UiInput placeholder="粘贴视频直链或分享文本（自动识别链接）" value={url} onChange={e => onUrlChange(e.target.value)} />
             </UiFormRow>
           ) : (
             <UiFormRow label="本地视频" hint="支持 MP4 / MOV / WEBM / M4V，文件不超过 200MB；上传后即可提交。">
@@ -546,42 +606,111 @@ export default function ImitateVideo() {
                 <div className="ui-task-id">任务号：{t.job_id}</div>
                 <div className="ui-badge-row">
                   <span className="ui-badge on">{STATUS_LABEL[t.status] || t.status}</span>
-                  <span className="ui-badge">{t.stage ? (STAGE_LABEL[t.stage] || t.stage) : '—'}</span>
                   <span className="ui-badge">来源：{sourceLabel(t.source)}</span>
+                  <span className="ui-badge">当前：{t.workflow_label || (t.stage ? (STAGE_LABEL[t.stage] || t.stage) : '—')}</span>
                 </div>
-                <div className="ui-task-meta">
-                  <MetaRow label="画幅 / 时长" value={[t.aspect_ratio, t.duration_sec ? `${t.duration_sec.toFixed(1)}s` : ''].filter(Boolean).join(' / ') || '—'} />
-                  <MetaRow label="创建时间" value={t.created_at} />
-                </div>
-                {/* V4.154：全自动流水线——卡片只展示进度与「确认生成」，不再要求用户逐阶段触发。 */}
+
+                {/* V4.157 / 需求2：五阶段工作流进度（服务端 stage/status 唯一推导） */}
+                <WorkflowSteps step={t.workflow_step || 1} status={t.status} />
+
                 <UiStack gap="tight">
-                  {t.source_file && (
-                    <UiLinkButton block href={imitateVideoApi.sourceUrl(t.job_id)} target="_blank" rel="noreferrer">预览原片</UiLinkButton>
-                  )}
+                  {/* ① 原视频分析：直接预览原片 */}
+                  <details className="ui-script-details" open>
+                    <summary>① 原视频分析 · {t.aspect_ratio || '画幅未知'}{t.duration_sec ? ` · ${t.duration_sec.toFixed(1)}s` : ''}</summary>
+                    <div className="ui-workflow-panel">
+                      {t.source_file ? (
+                        <video className="ui-video" src={imitateVideoApi.sourceUrl(t.job_id)} controls playsInline />
+                      ) : (
+                        <div className="ui-empty">原片文件缺失</div>
+                      )}
+                    </div>
+                  </details>
+
+                  {/* ② 结果输出：分析拆解 A1–A10，默认折叠 */}
+                  <details className="ui-script-details">
+                    <summary>② 结果输出 · 分析拆解 A1–A10（点击展开）</summary>
+                    <div className="ui-workflow-panel">
+                      {t.analysis_script_json && Object.keys(A_LABELS).length ? (
+                        <div className="ui-script-list">
+                          {Object.keys(A_LABELS).map(k => (
+                            <ScriptDetails key={k} code={k} label={A_LABELS[k]} value={t.analysis_script_json?.[k] ?? {}} />
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="ui-empty">分析拆解尚未生成</div>
+                      )}
+                    </div>
+                  </details>
+
+                  {/* ③ 新视频脚本：创作脚本 C1–C8，默认折叠 */}
+                  <details className="ui-script-details">
+                    <summary>③ 新视频脚本 · 全部策划内容 C1–C8（点击展开）</summary>
+                    <div className="ui-workflow-panel">
+                      {t.creation_script_json ? (
+                        <div className="ui-script-list">
+                          {Object.keys(C_LABELS).map(k => (
+                            <ScriptDetails key={k} code={k} label={C_LABELS[k]} value={t.creation_script_json?.[k] ?? {}} />
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="ui-empty">创作脚本尚未生成</div>
+                      )}
+                    </div>
+                  </details>
+
+                  {/* ④ 新视频创作：生成中状态 */}
+                  <details className="ui-script-details">
+                    <summary>④ 新视频创作 · {(t.workflow_step || 1) >= 4 ? (t.stage === 'completed' ? '已完成' : '生成中') : '等待中'}</summary>
+                    <div className="ui-workflow-panel">
+                      {(t.workflow_step || 1) >= 4 || t.stage === 'completed'
+                        ? <div className="ui-badge on">{t.stage ? (STAGE_LABEL[t.stage] || t.stage) : '生成中'} · 系统自动逐镜生成，无需人工操作</div>
+                        : <div className="ui-empty">确认并授权出片后，系统将自动开始逐镜生成</div>}
+                    </div>
+                  </details>
+
+                  {/* ⑤ 新视频创作完成：成片预览 + 规格参数 */}
+                  <details className="ui-script-details">
+                    <summary>⑤ 新视频创作完成 · 成片预览</summary>
+                    <div className="ui-workflow-panel">
+                      {t.final_video_url ? (
+                        <UiStack gap="tight">
+                          <video className="ui-video" src={api.fileUrl(t.final_video_url)} controls playsInline />
+                          <div className="ui-kv">
+                            <MetaRow label="比例" value={t.final_video_spec?.aspect || '—'} />
+                            <MetaRow label="时长" value={t.final_video_spec?.duration_sec ? `${Number(t.final_video_spec.duration_sec).toFixed(1)} 秒` : '—'} />
+                            <MetaRow label="时长来源" value={t.final_video_spec?.duration_source || '—'} />
+                            <MetaRow label="交付状态" value={t.final_video_spec?.delivery_status || '—'} />
+                          </div>
+                        </UiStack>
+                      ) : (
+                        <div className="ui-empty">成片尚未生成</div>
+                      )}
+                    </div>
+                  </details>
+
+                  {/* 闸门：awaiting_confirm 时一次点击完成「确认 + 授权出片」 */}
                   {t.stage === 'awaiting_confirm' ? (
-                    <>
-                      <UiButton block onClick={() => void openCreation(t)}>查看创作脚本</UiButton>
-                      <UiButton variant="primary" block disabled={!!confirmingId}
-                        onClick={() => void confirmCreation(t)}>
+                    <UiStack gap="tight">
+                      <UiCheckRow checked={feeAck} onChange={setFeeAck}>
+                        我已知晓成本预估与合规标注，确认并按此脚本开始出片（将产生费用）
+                      </UiCheckRow>
+                      <UiButton variant="primary" block disabled={!feeAck || !!confirmingId}
+                        onClick={() => void confirmAndRender(t)}>
                         {confirmingId === t.job_id ? '确认中…' : '确认生成'}
                       </UiButton>
-                    </>
-                  ) : t.creation_status === 'confirmed' || t.stage === 'creation_confirmed' ? (
-                    <UiButton block onClick={() => void openCreation(t)}>已确认 · 查看创作脚本</UiButton>
-                  ) : t.creation_script_id ? (
-                    <UiButton block onClick={() => void openCreation(t)}>查看创作脚本（生成中）</UiButton>
-                  ) : t.stage === 'analysis_pending' || t.stage === 'creation_pending' ? (
-                    <div className="ui-badge on">正在自动解析并生成脚本…</div>
-                  ) : t.stage === 'analysis_unavailable' || t.stage === 'creation_unavailable' ? (
+                    </UiStack>
+                  ) : null}
+
+                  {/* 异常态：如实展示原因与唯一动作，不冒充成功 */}
+                  {(t.status === 'failed' || t.status === 'needs_attention') && t.error_message && (
+                    <div className="ui-message err">{t.error_message}{t.error_action ? ` · ${t.error_action}` : ''}</div>
+                  )}
+                  {(t.stage === 'analysis_unavailable' || t.stage === 'creation_unavailable') && (
                     <UiButton block disabled={!!(analyzingId || creatingScriptId)}
                       onClick={() => void (t.stage === 'creation_unavailable' ? triggerCreation(t) : triggerAnalyze(t))}>
                       重试自动解析
                     </UiButton>
-                  ) : t.stage === 'source_acquiring' ? (
-                    <UiButton block disabled={!!analyzingId} onClick={() => void triggerAnalyze(t)}>
-                      {analyzingId === t.job_id ? '提交中…' : '继续自动解析'}
-                    </UiButton>
-                  ) : null}
+                  )}
                 </UiStack>
               </div>
             ))}
@@ -730,13 +859,13 @@ export default function ImitateVideo() {
               </div>
 
               {creationTask.stage === 'awaiting_confirm' && (
-                <UiPanel title="确认闸门" subtitle="确认后冻结脚本与幂等键；本版不会提交供应商，也不会设置任何视频付费字段。">
+                <UiPanel title="确认闸门" subtitle="确认后冻结脚本与幂等键，并以该脚本授权出片（将产生视频费用）。">
                   <UiStack>
                     <UiCheckRow checked={feeAck} onChange={setFeeAck}>
-                      我已知晓上述预计消耗与合规标注，确认按此脚本进入后续生成
+                      我已知晓上述预计消耗与合规标注，确认按此脚本开始出片（将产生费用）
                     </UiCheckRow>
                     <UiButton variant="primary" block disabled={!feeAck || !!confirmingId}
-                      onClick={() => void confirmCreation(creationTask)}>
+                      onClick={() => void confirmAndRender(creationTask)}>
                       {confirmingId ? '确认中…' : '确认生成'}
                     </UiButton>
                   </UiStack>
