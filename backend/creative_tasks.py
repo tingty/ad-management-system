@@ -686,8 +686,18 @@ async def _drive(db: Session, job: GenerationJob) -> None:
         else:
             job.stage, job.status = "creation_unavailable", "needs_attention"
             job.error_code, job.error_stage = "CREATION_UNAVAILABLE", "creation"
-            job.error_message = str(result.get("reason") or "创作脚本不可用")[:500]
-            job.error_action = "请在「系统设置 → 大模型配置」测试 copy 用途（未配置时可复用已通过的 analysis）后重试"
+            reason = str(result.get("reason") or "创作脚本不可用")[:500]
+            job.error_message = reason
+            # V4.168/P0-B：按真实原因给出唯一动作，避免把所有失败都误指为模型未配置。
+            try:
+                from imitate_creation_script import creation_error_action
+                job.error_action = creation_error_action(reason)
+            except Exception:
+                job.error_action = "请点「重试生成脚本」；若反复失败请检查任务配置"
+            # V4.168/P1：保留原始返回片段供取证（脱敏），不臆造脚本。
+            excerpt = str(result.get("raw_excerpt") or "")[:600]
+            if excerpt:
+                job.result_json = {**(job.result_json or {}), "creation_raw_excerpt": excerpt}
         job.next_poll_at = None   # 本版没有后续自动阶段，禁止空转
         job.updated_at = _now()
         db.commit()

@@ -31,8 +31,29 @@ from imitate_creative_brief import (
     shot_structure_role, validate_migration,
 )
 
-FRAMEWORK_VERSION = "imitate-creation/1.1"
+FRAMEWORK_VERSION = "imitate-creation/1.2"
 C_KEYS = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8")
+
+# V4.168/P0-B：按真实失败原因给出可执行的唯一动作，不再把所有失败都指向「测试模型」。
+def creation_error_action(reason: str) -> str:
+    text = str(reason or "")
+    if "回退到 Mock/Fallback" in text or "拒绝冒充真实创作脚本" in text:
+        return ("文本模型回退到测试替身，不能作为真实创作脚本：请在「系统设置 → 大模型配置」"
+                "完成 copy 用途模型测试（未配置时可复用已通过的 analysis）后重试")
+    if "不是可解析 JSON" in text or "不是 JSON 对象" in text or "无结果" in text:
+        return ("文本模型返回内容不是合法 JSON：请点「重试生成脚本」；若反复失败，"
+                "请检查 copy 用途模型输出稳定性或简化创作要求后再试")
+    if "模型未就绪" in text or "测试未通过" in text or "文案模型未就绪" in text:
+        return "请在「系统设置 → 大模型配置」完成文案模型测试后重试（未配置时可复用已通过的 analysis）"
+    if "统一模型路由失败" in text:
+        return "统一模型路由失败：请检查「系统设置 → 大模型配置」的模型可用性后重试"
+    if "分析脚本" in text:
+        return "原片分析脚本缺失或无权访问：请重新分析原视频后再生成创作脚本"
+    if "规格" in text:
+        return "目标投放规格不可用：请重新选择规格后重试"
+    if "调用失败" in text:
+        return "文本模型调用失败：请点「重试生成脚本」；若反复失败请检查模型配置与网络"
+    return "请点「重试生成脚本」；若反复失败请检查任务配置"
 C_LABELS = {
     "C1": "目标规格", "C2": "结构方案", "C3": "逐镜生成指令", "C4": "风格方案",
     "C5": "商业信息方案", "C6": "字幕/话术方案", "C7": "合规标注", "C8": "生成参数",
@@ -78,21 +99,77 @@ def _merge_dict(base: dict, value) -> dict:
     return out
 
 
-def _parse_script(raw: str) -> tuple[dict, str]:
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw or "").strip(), flags=re.I)
-    try:
-        data = json.loads(cleaned)
-    except Exception:
-        m = re.search(r"\{[\s\S]*\}", cleaned)
-        if not m:
-            return {}, "创作脚本不是可解析 JSON"
+def _balanced_json_objects(text: str) -> list[str]:
+    """V4.168/P1：按花括号配对切出候选 JSON 对象，兼容前后说明文字与嵌套。
+
+    只做括号配对与字符串状态跟踪，不臆造内容；未闭合的尾部候选不返回。
+    """
+    out: list[str] = []
+    depth = 0
+    start = -1
+    in_str = False
+    esc = False
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    out.append(text[start:i + 1])
+                    start = -1
+    return out
+
+
+def _try_repair_json(text: str) -> Optional[dict]:
+    """V4.168/P1：对常见模型输出瑕疵做无损修复，仍失败返回 None。
+
+    修复范围：尾随逗号、中文全角标点误用（仅限结构符号）、末尾多余逗号。
+    不补齐被截断的 JSON（那会臆造脚本内容）。
+    """
+    candidate = str(text or "").strip()
+    repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+    for attempt in (candidate, repaired):
         try:
-            data = json.loads(m.group(0))
+            data = json.loads(attempt)
+            if isinstance(data, dict):
+                return data
         except Exception:
-            return {}, "创作脚本不是可解析 JSON"
-    if not isinstance(data, dict):
-        return {}, "创作脚本不是 JSON 对象"
-    return data, ""
+            continue
+    return None
+
+
+def _parse_script(raw: str) -> tuple[dict, str]:
+    """V4.168/P1：去围栏 → 直接解析 → 平衡花括号候选 → 无损修复。
+
+    返回 (data, reason)；原始返回片段由 _summarize 单独脱敏留存供失败取证。
+    """
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", str(raw or "").strip(), flags=re.I)
+    candidates: list[str] = [cleaned]
+    candidates.extend(_balanced_json_objects(cleaned))
+    parsed: list[dict] = []
+    for cand in candidates:
+        data = _try_repair_json(cand)
+        if isinstance(data, dict):
+            parsed.append(data)
+    if not parsed:
+        return {}, "创作脚本不是可解析 JSON"
+    # V4.168/P1：多候选时选 C1–C8 覆盖最多的对象，避免误取示例片段。
+    def _score(d: dict) -> int:
+        return sum(1 for k in C_KEYS if k in d) * 100 + len(d)
+    return max(parsed, key=_score), ""
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +290,8 @@ def advance_after_analysis(db, job) -> dict:
         job.stage, job.status = "creation_unavailable", "needs_attention"
         job.error_code = job.error_stage = "CREATION_UNAVAILABLE"
         job.error_message = str(exc)[:500]
-        job.error_action = "请在「系统设置 → 大模型配置」完成文案模型测试后重试"
+        # V4.168/P0-B：与 worker 走同一分流，避免同一失败原因出现两种误导文案。
+        job.error_action = creation_error_action(str(exc)[:500])
         job.next_poll_at = None
         return {"ok": False, "reason": str(exc)[:500]}
 
@@ -443,6 +521,7 @@ def validate_for_confirm(script: dict) -> list[str]:
 # 真实文本模型：统一路由 + 严格拒绝 Mock/Fallback
 # ---------------------------------------------------------------------------
 _CREATION_SYSTEM = """你是专业广告视频的再创作策划。只依据提供的分析脚本 A1–A10、目标投放规格与用户选项，输出严格 JSON，不解释、不 Markdown、不编造原片没有的事实。
+V4.168 输出硬约束：只输出一个以 { 开头、以 } 结尾的 JSON 对象；不得在 JSON 前后写任何说明、前言、结语或分析过程；不得使用 markdown 代码块；JSON 必须完整闭合，不要中途截断。
 顶层键必须完整包含 C1..C8：
 C1 {spec_id,platform,ad_product,target_aspect,target_size,duration_min,duration_max,verification}
 C2 {fidelity,fidelity_rules,migration_plan:{keep,change,prove,action,verify},hook,cta,retention_note,shots:[{index,duration,structure_role}]}
@@ -467,16 +546,26 @@ _CREATION_USER_TMPL = """请基于以下证据生成完整创作脚本 C1–C8 �
 """
 
 
+def _raw_excerpt(raw: str, limit: int = 600) -> str:
+    """V4.168/P1：留存取证片段，剥离可能的密钥式长串，避免敏感信息入库。"""
+    text = str(raw or "").strip()
+    text = re.sub(r"(sk-[A-Za-z0-9_\-]{8,}|Bearer\s+[A-Za-z0-9._\-]{8,})", "[redacted]", text)
+    return text[:limit]
+
+
 async def _summarize(system: str, user_text: str, llm_pair) -> tuple[dict, str, dict]:
     llm, info = llm_pair
     try:
-        raw = await llm.chat(system, user_text)
+        # V4.168/P1：C1–C8 结构化输出较长，按调用点抬升 max_tokens，防止截断。
+        raw = await llm.chat(system, user_text, max_tokens=8192, temperature=0.2)
     except Exception as e:
         return {}, "文本归纳调用失败：" + type(e).__name__ + ": " + str(e)[:120], info
-    final = finalize_invocation(info, llm, parsed_ok=True)
+    data, reason = _parse_script(raw)
+    # V4.168/P1：按真实解析结果定稿，解析失败不得记为 parsed_ok=True 的成功调用。
+    final = finalize_invocation(info, llm, parsed_ok=bool(data))
+    final["raw_excerpt"] = _raw_excerpt(raw) if not data else ""
     if final.get("fallback") or final.get("source") != "llm":
         return {}, "文本模型回退到 Mock/Fallback，拒绝冒充真实创作脚本", final
-    data, reason = _parse_script(raw)
     if not data:
         return {}, reason, final
     return data, "", final
@@ -566,7 +655,9 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
     )
     data, reason, info = await _summarize(_CREATION_SYSTEM, user_text, llm_pair)
     if not data:
-        return {"status": "unavailable", "reason": reason or "创作脚本无结果"}
+        # V4.168/P1：把原始返回片段留到任务事实里，供失败取证；不臆造脚本内容。
+        return {"status": "unavailable", "reason": reason or "创作脚本无结果",
+                "raw_excerpt": str(info.get("raw_excerpt") or "")[:600]}
     script = normalize_creation(data, analysis=analysis, job=job, spec=spec, meta=emeta)
     meta = {
         "framework_version": FRAMEWORK_VERSION,

@@ -1384,8 +1384,8 @@ class OpenAICompatibleLLM(LLMProvider):
                         {"role": "user", "content": user},
                     ],
                     "temperature": self.params.get("temperature", 0.7),
-                    # 9 模块结构化 JSON 输出较长，上限过小会被截断导致解析失败；这里设下限保护。
-                    "max_tokens": max(int(self.params.get("max_tokens", 4096)), 3000),
+                    # V4.168/P1：调用点可传 max_tokens 覆盖（创作 C1–C8 结构化输出较长）；缺省仍用配置+下限保护。
+                    "max_tokens": max(int(kw.get("max_tokens") or self.params.get("max_tokens", 4096)), 3000),
                 },
             )
             r.raise_for_status()
@@ -1407,7 +1407,7 @@ class AnthropicLLM(LLMProvider):
                          "Content-Type": "application/json"},
                 json={
                     "model": self.model,
-                    "max_tokens": max(int(self.params.get("max_tokens", 4096)), 256),
+                    "max_tokens": max(int(kw.get("max_tokens") or self.params.get("max_tokens", 4096)), 256),
                     "temperature": self.params.get("temperature", 0.7),
                     "system": system,
                     "messages": [{"role": "user", "content": user}],
@@ -1435,7 +1435,7 @@ class GeminiLLM(LLMProvider):
                     "systemInstruction": {"parts": [{"text": system}]},
                     "contents": [{"role": "user", "parts": [{"text": user}]}],
                     "generationConfig": {
-                        "maxOutputTokens": max(int(self.params.get("max_tokens", 4096)), 3000),
+                        "maxOutputTokens": max(int(kw.get("max_tokens") or self.params.get("max_tokens", 4096)), 3000),
                         "temperature": self.params.get("temperature", 0.7),
                     },
                 },

@@ -49,7 +49,13 @@ class TestImitateUiV4154(unittest.TestCase):
         self.assertIn("确认生成", self.page)
         # 任务卡片不再出现手动逐阶段触发按钮（脚本区空状态提示文案不算触发入口）
         self.assertNotIn('onClick={() => void triggerAnalyze(t)}>生成分析脚本', self.page)
-        self.assertNotIn('onClick={() => void triggerCreation(t)}>', self.page)
+        # V4.168：失败态新增「重试生成脚本」专用按钮，但仅存在于 creation_failed 分支内；
+        # 正常自动流水线仍不出现手动逐阶段触发入口。
+        self.assertIn("t.creation_failed ? (", self.page)
+        failed_block = self.page.split("t.creation_failed ? (", 1)[1].split(
+            ") : t.stage === 'awaiting_confirm'", 1)[0]
+        self.assertIn('onClick={() => void triggerCreation(t)}>', failed_block)
+        self.assertIn('重试生成脚本', failed_block)
 
     def test_04_auto_pipeline_contract(self):
         self.assertIn('"auto_pipeline": bool(opt.get("auto_pipeline"))', self.video)

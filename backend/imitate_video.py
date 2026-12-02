@@ -299,6 +299,10 @@ def _task_view(j: GenerationJob) -> dict:
         "creation_script_id": res.get("creation_script_id") or "",
         "creation_status": res.get("creation_status") or "",
         "creation_cached": bool(res.get("creation_cached")),
+        # V4.168/P0-A：创作脚本失败是服务端事实，前端据此如实显示「创作受阻」，不显示「等待中」。
+        "creation_failed": (j.stage or "") == "creation_unavailable",
+        # V4.168/P1：失败时的原始返回片段（已脱敏），供界面展开取证。
+        "creation_raw_excerpt": str(res.get("creation_raw_excerpt") or "")[:600],
         "creation_idempotency_key": res.get("creation_idempotency_key") or "",
         "creation_cost_estimate": res.get("creation_cost_estimate") or {},
         # V4.157 / 需求2：五阶段工作流 + 成片信息

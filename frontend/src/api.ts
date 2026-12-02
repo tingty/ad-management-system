@@ -1790,6 +1790,9 @@ export interface ImitateTask {
   creation_script_id?: string
   creation_status?: string
   creation_cached?: boolean
+  /* V4.168：创作脚本失败事实 + 脱敏原始返回片段（服务端下发，前端不推断） */
+  creation_failed?: boolean
+  creation_raw_excerpt?: string
   creation_idempotency_key?: string
   creation_cost_estimate?: Record<string, any>
   error_message?: string

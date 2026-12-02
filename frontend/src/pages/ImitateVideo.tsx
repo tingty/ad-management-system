@@ -875,13 +875,55 @@ export default function ImitateVideo() {
                     </div>
                   </details>
 
-                  {/* ④ 新视频创作：生成中状态 */}
-                  <details className="ui-script-details">
-                    <summary>④ 新视频创作 · {(t.workflow_step || 1) >= 4 ? (t.stage === 'completed' ? '已完成' : '生成中') : '等待中'}</summary>
+                  {/* V4.168/P0-A+C：④ 新视频创作——按服务端事实显示真实状态；授权按钮与失败重试均在折叠区内可见 */}
+                  <details className="ui-script-details" open={!!t.creation_failed || t.stage === 'awaiting_confirm' || t.stage === 'creation_confirmed'}>
+                    <summary>④ 新视频创作 · {
+                      t.creation_failed ? '创作受阻'
+                        : t.stage === 'awaiting_confirm' ? '待授权出片'
+                          : t.stage === 'creation_confirmed' ? '已确认 · 待出片'
+                            : (t.workflow_step || 1) >= 4 ? (t.stage === 'completed' ? '已完成' : '生成中')
+                              : t.stage === 'creation_pending' ? '脚本生成中'
+                                : '等待中'
+                    }</summary>
                     <div className="ui-workflow-panel">
-                      {(t.workflow_step || 1) >= 4 || t.stage === 'completed'
-                        ? <div className="ui-badge on">{t.stage ? (STAGE_LABEL[t.stage] || t.stage) : '生成中'} · 系统自动整片生成，无需人工操作</div>
-                        : <div className="ui-empty">确认并授权出片后，系统将自动开始整片生成</div>}
+                      {t.creation_failed ? (
+                        <UiStack gap="tight">
+                          <div className="ui-message err">{t.error_message || '创作脚本不可用'}{t.error_action ? ` · ${t.error_action}` : ''}</div>
+                          {t.creation_raw_excerpt ? (
+                            <details className="ui-script-details">
+                              <summary>查看模型原始返回片段（脱敏）</summary>
+                              <div className="ui-kv"><div className="ui-field-hint">{t.creation_raw_excerpt}</div></div>
+                            </details>
+                          ) : null}
+                          <UiButton block disabled={!!creatingScriptId}
+                            onClick={() => void triggerCreation(t)}>
+                            {creatingScriptId === t.job_id ? '重新生成中…' : '重试生成脚本'}
+                          </UiButton>
+                        </UiStack>
+                      ) : t.stage === 'awaiting_confirm' ? (
+                        <UiStack gap="tight">
+                          <div className="ui-field-hint">脚本已就绪，确认授权后将开始整片生成（将产生费用）。</div>
+                          <UiCheckRow checked={feeAck} onChange={setFeeAck}>
+                            我已知晓成本预估与合规标注，确认并按此脚本开始出片（将产生费用）
+                          </UiCheckRow>
+                          <UiButton variant="primary" block disabled={!feeAck || !!confirmingId || creationEditing}
+                            onClick={() => void confirmAndRender(t)}>
+                            {confirmingId === t.job_id ? '确认中…' : '确认生成'}
+                          </UiButton>
+                        </UiStack>
+                      ) : t.stage === 'creation_confirmed' ? (
+                        <UiStack gap="tight">
+                          <div className="ui-message">脚本已确认，但出片尚未启动；继续出片会沿用已确认版本，不会重复计费。</div>
+                          <UiButton variant="primary" block disabled={!!confirmingId}
+                            onClick={() => void renderOnly(t)}>
+                            {confirmingId === t.job_id ? '出片请求中…' : '继续出片'}
+                          </UiButton>
+                        </UiStack>
+                      ) : (t.workflow_step || 1) >= 4 || t.stage === 'completed' ? (
+                        <div className="ui-badge on">{t.stage ? (STAGE_LABEL[t.stage] || t.stage) : '生成中'} · 系统自动整片生成，无需人工操作</div>
+                      ) : (
+                        <div className="ui-empty">待分析脚本就绪后，系统将自动生成创作脚本并在此等待授权。</div>
+                      )}
                     </div>
                   </details>
 
@@ -910,37 +952,16 @@ export default function ImitateVideo() {
                     </div>
                   </details>
 
-                  {/* 闸门：awaiting_confirm 时一次点击完成「确认 + 授权出片」 */}
-                  {t.stage === 'awaiting_confirm' ? (
-                    <UiStack gap="tight">
-                      <UiCheckRow checked={feeAck} onChange={setFeeAck}>
-                        我已知晓成本预估与合规标注，确认并按此脚本开始出片（将产生费用）
-                      </UiCheckRow>
-                      <UiButton variant="primary" block disabled={!feeAck || !!confirmingId || creationEditing}
-                        onClick={() => void confirmAndRender(t)}>
-                        {confirmingId === t.job_id ? '确认中…' : '确认生成'}
-                      </UiButton>
-                    </UiStack>
-                  ) : null}
+                  {/* V4.168/P0-C：确认/继续出片按钮已移入阶段④折叠区，避免折叠区外按钮与「等待中」文案脱节。 */}
 
-                  {/* V4.164/F03：确认已成功但 render 失败时保留继续入口，不重新确认、不重复计费 */}
-                  {t.stage === 'creation_confirmed' ? (
-                    <UiStack gap="tight">
-                      <div className="ui-message">脚本已确认，但出片尚未启动；继续出片会沿用已确认版本，不会重复计费。</div>
-                      <UiButton variant="primary" block disabled={!!confirmingId}
-                        onClick={() => void renderOnly(t)}>
-                        {confirmingId === t.job_id ? '出片请求中…' : '继续出片'}
-                      </UiButton>
-                    </UiStack>
-                  ) : null}
-
-                  {/* 异常态：如实展示原因与唯一动作，不冒充成功 */}
-                  {(t.status === 'failed' || t.status === 'needs_attention') && t.error_message && (
+                  {/* 异常态：如实展示原因与唯一动作，不冒充成功。创作受阻已在阶段④内展示+重试，不重复。 */}
+                  {(t.status === 'failed' || t.status === 'needs_attention') && t.error_message && !t.creation_failed && (
                     <div className="ui-message err">{t.error_message}{t.error_action ? ` · ${t.error_action}` : ''}</div>
                   )}
-                  {(t.stage === 'analysis_unavailable' || t.stage === 'creation_unavailable') && (
-                    <UiButton block disabled={!!(analyzingId || creatingScriptId)}
-                      onClick={() => void (t.stage === 'creation_unavailable' ? triggerCreation(t) : triggerAnalyze(t))}>
+                  {/* V4.168/P0-A：创作脚本失败改由阶段④内「重试生成脚本」专用按钮处理；底部只兜底分析失败。 */}
+                  {t.stage === 'analysis_unavailable' && (
+                    <UiButton block disabled={!!analyzingId}
+                      onClick={() => void triggerAnalyze(t)}>
                       重试自动解析
                     </UiButton>
                   )}
