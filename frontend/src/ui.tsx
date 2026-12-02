@@ -9,7 +9,7 @@
  * 2. 控件同时挂 cwb-* 与 ui-* 类名，外观直接复用创意工作台既有 CSS，避免两套样式漂移；
  * 3. 布局类 ui-page / ui-card / ui-form / ui-form-row 均为纵向单列，间距由 CSS 变量统一提供。
  */
-import { forwardRef } from 'react'
+import { forwardRef, useState } from 'react'
 import type {
   AnchorHTMLAttributes,
   ButtonHTMLAttributes,
@@ -169,6 +169,127 @@ export function UiRadioRow({
           <span>{opt.label}</span>
         </label>
       ))}
+    </div>
+  )
+}
+
+/* ===== V4.163 · JSON 可读视图（API 测试响应、原始 payload 等通用） ===== */
+
+type UiJsonKind = 'object' | 'array' | 'string' | 'number' | 'boolean' | 'null'
+
+function uiJsonKindOf(v: unknown): UiJsonKind {
+  if (v === null || v === undefined) return 'null'
+  if (Array.isArray(v)) return 'array'
+  if (typeof v === 'object') return 'object'
+  if (typeof v === 'string') return 'string'
+  if (typeof v === 'number') return 'number'
+  return 'boolean'
+}
+
+function uiJsonScalar(v: unknown): string {
+  if (v === null || v === undefined) return 'null'
+  if (typeof v === 'string') return JSON.stringify(v.length > 120 ? `${v.slice(0, 120)}…` : v)
+  return String(v)
+}
+
+function UiJsonNode({ label, value, depth, openDepth }: {
+  label: string | null
+  value: unknown
+  depth: number
+  openDepth: number
+}) {
+  const [open, setOpen] = useState(depth < openDepth)
+  const kind = uiJsonKindOf(value)
+  const indent = { paddingLeft: `calc(var(--ui-json-indent) * ${depth})` }
+  const name = label === null ? null : (
+    <>
+      <span className="ui-json-key">{JSON.stringify(label)}</span>
+      <span className="ui-json-punc">: </span>
+    </>
+  )
+  if (kind !== 'object' && kind !== 'array') {
+    return (
+      <div className="ui-json-line" style={indent}>
+        {name}
+        <span className={`ui-json-val ui-json-${kind}`} title={typeof value === 'string' ? value : undefined}>
+          {uiJsonScalar(value)}
+        </span>
+      </div>
+    )
+  }
+  const entries: Array<[string, unknown]> = Array.isArray(value)
+    ? value.map((item, i) => [`[${i}]`, item])
+    : Object.entries(value as Record<string, unknown>)
+  return (
+    <div className="ui-json-node">
+      <div className="ui-json-line" style={indent}>
+        <button type="button" className="ui-json-toggle" aria-expanded={open} onClick={() => setOpen(o => !o)}>
+          {open ? '▾' : '▸'}
+        </button>
+        {name}
+        <span className="ui-json-kind">{kind === 'array' ? `Array(${entries.length})` : `Object(${entries.length})`}</span>
+      </div>
+      {open && entries.map(([key, val]) => (
+        <UiJsonNode key={key} label={key} value={val} depth={depth + 1} openDepth={openDepth} />
+      ))}
+    </div>
+  )
+}
+
+/**
+ * JSON 可读视图：结构化 value 优先，字符串/文本自动尝试 JSON.parse；
+ * 树形默认展开前两层，支持逐级折叠、树形/原文切换与一键复制。
+ * 非 JSON 内容降级为等宽原文，不篡改上游内容。
+ */
+export function UiJsonView({ value, text, className = '', openDepth = 2 }: {
+  value?: unknown
+  text?: string
+  className?: string
+  openDepth?: number
+}) {
+  const [mode, setMode] = useState<'tree' | 'raw'>('tree')
+  const [copied, setCopied] = useState(false)
+  let parsed: unknown = value
+  let isJson = false
+  if (typeof value === 'string' && value.trim()) {
+    try { parsed = JSON.parse(value); isJson = true } catch { parsed = value }
+  } else if (value !== null && value !== undefined && value !== '') {
+    isJson = true
+  } else if (typeof text === 'string' && text.trim()) {
+    try { parsed = JSON.parse(text); isJson = true } catch { parsed = text }
+  }
+  const raw = typeof text === 'string' && text.trim() ? text
+    : isJson ? JSON.stringify(parsed, null, 2)
+      : (text || '—')
+  const count = Array.isArray(parsed) ? parsed.length
+    : parsed && typeof parsed === 'object' ? Object.keys(parsed as Record<string, unknown>).length
+      : 1
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(raw)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    } catch { setCopied(false) }
+  }
+  return (
+    <div className={join('ui-json-view', className)}>
+      <div className="ui-json-toolbar">
+        <span className={join('ui-json-badge', !isJson && 'raw')}>{isJson ? `JSON · ${count} 项` : '文本'}</span>
+        <span className="ui-json-meta">{isJson ? '树形视图 · 点击箭头展开' : '非 JSON 原文'}</span>
+        {isJson && (
+          <button type="button" className="ui-json-tool" onClick={() => setMode(m => m === 'tree' ? 'raw' : 'tree')}>
+            {mode === 'tree' ? '原文' : '树形'}
+          </button>
+        )}
+        <button type="button" className="ui-json-tool" onClick={() => void copy()}>{copied ? '已复制' : '复制'}</button>
+      </div>
+      {!isJson || mode === 'raw' ? (
+        <pre className="ui-json-raw">{raw}</pre>
+      ) : (
+        <div className="ui-json-tree">
+          <UiJsonNode label={null} value={parsed} depth={0} openDepth={openDepth} />
+        </div>
+      )}
     </div>
   )
 }

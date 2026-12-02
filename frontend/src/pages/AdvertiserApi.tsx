@@ -1,5 +1,7 @@
 /**
- * V4.128 / V4.129 / V4.131 / V4.132 / V4.133 / V4.134 / V4.137 / V4.153 · 广告主数据 / API对接。
+ * V4.128 / V4.129 / V4.131 / V4.132 / V4.133 / V4.134 / V4.137 / V4.153 / V4.163 · 广告主数据 / API对接。
+ * V4.163：测试抽屉「响应结果」改用共享 UiJsonView：树形折叠 + 类型着色 + 原文切换 + 一键复制；
+ * 非 JSON 上游原文降级展示，不篡改内容。
  * V4.153：模板声明 credential_compose 时，新建/编辑弹窗按 parts 渲染独立输入框，
  * 保存时拼成 oauthcc:client_id|client_secret|sid 存入既有 token 列；后端拉取链路零改动。
  * V4.137：所有时间列与测试时间统一按东八区北京时间展示（无时区后缀按 UTC 解析）。
@@ -22,6 +24,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { advertiserApi, ApiBackfillCoverage, ApiConnection, ApiFetchRun, ApiSchedule, ApiTemplate, ApiTestResult } from '../api'
 import { beijingToday, fmtBeijing } from '../datetime'
+import { UiJsonView } from '../ui'
 
 type Msg = { kind: 'ok' | 'err'; text: string }
 type TestDrawer = {
@@ -596,12 +599,15 @@ export default function AdvertiserApi() {
                 <div className="ad-drawer-sec-head">
                   <span className="ad-step">03</span>
                   <h4>响应结果</h4>
-                  <span className="ad-drawer-sec-note">上游原文 · 可完整滚动查看</span>
+                  <span className="ad-drawer-sec-note">结构化 JSON · 可折叠 / 复制</span>
                 </div>
                 {testDrawer.loading ? (
                   <div className="ad-drawer-loading">正在请求 {drawerTpl?.name || '上游'} 接口，请稍候…</div>
                 ) : (
-                  <pre className="ad-response">{pretty(drawerResult?.response_text)}</pre>
+                  <UiJsonView
+                    value={drawerResult?.response}
+                    text={pretty(drawerResult?.response_text)}
+                  />
                 )}
               </section>
             </div>
