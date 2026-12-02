@@ -2866,3 +2866,10 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
 .ui-json-val.ui-json-boolean { color: var(--primary); font-weight: 600; }
 .ui-json-val.ui-json-null { color: var(--muted); }
 .ui-json-kind { color: var(--muted); font-style: italic; }
+
+/* ==================== V4.171：模仿创作视频 · 源视频预览与元数据右侧抽屉 ==================== */
+/* 抽屉外壳复用 .ctd/.ctd-mask；仅关闭按钮与视频预览间距做专用微调，避免与 .ui-btn 样式冲突。 */
+.ui-btn.ivsd-close { background: none; border: none; box-shadow: none; padding: 0 4px;
+  font-size: 22px; line-height: 1; color: var(--muted); cursor: pointer; }
+.ui-btn.ivsd-close:hover { color: var(--text); background: none; }
+.ivsd-body-stack .ui-video { width: 100%; margin-bottom: 4px; }

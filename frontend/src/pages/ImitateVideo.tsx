@@ -21,6 +21,8 @@
  *         提高新产品事实准确度，未填时按纯结构模仿出片并如实标注，不再拦截建任务。
  * V4.170：产品链接改为输入后自动解析（防抖 + 同 URL 去重 + 竞态保护 + 失败局部提示），
  *         不再要求手动点按钮；手动按钮保留为重试兜底。
+ * V4.171：「源视频预览与元数据」从新建卡片内移到右侧滑出抽屉（复用 ctd 抽屉样式）；
+ *         权利声明改为默认确认、隐藏勾选框，仅以只读标记展示「已默认确认」，仍传 true 留痕。
  *
  * 业务逻辑保持不变；本版只改 UI 结构与样式。
  */
@@ -32,7 +34,7 @@ import {
 } from '../api'
 import {
   UiActionRow, UiButton, UiCard, UiCheckRow, UiFormRow, UiInput,
-  UiLinkButton, UiPanel, UiRadioRow, UiSelect, UiStack, UiTextarea,
+  UiPanel, UiRadioRow, UiSelect, UiStack, UiTextarea,
 } from '../ui'
 
 type Msg = { kind: 'ok' | 'err'; text: string }
@@ -140,7 +142,10 @@ export default function ImitateVideo() {
   const [taskName, setTaskName] = useState('')
   const [source, setSource] = useState<ImitateSource | null>(null)
   const [acquiring, setAcquiring] = useState(false)
-  const [rightsAck, setRightsAck] = useState(false)
+  // V4.171：权利声明改为默认确认（不展示勾选框）；仍以 true 传入后端留痕。
+  const [rightsAck, setRightsAck] = useState(true)
+  // V4.171：源视频预览与元数据改为右侧滑出抽屉
+  const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false)
   const [specs, setSpecs] = useState<ImitateVideoSpec[]>([])
   const [targetSpecId, setTargetSpecId] = useState('')
   const [structureFidelity, setStructureFidelity] = useState('high')
@@ -653,7 +658,8 @@ export default function ImitateVideo() {
       })
       setMsg({ kind: 'ok', text: `任务已提交：${r.job_id}，尚未提交视频渲染费用；原片分析与文本策划可能产生模型 token 费用` })
       setSource(null)
-      setTaskName(''); setUrl(''); setRightsAck(false)
+      setSourceDrawerOpen(false)
+      setTaskName(''); setUrl(''); setRightsAck(true)   // V4.171：默认授权，提交后恢复默认态
       if (fileRef.current) fileRef.current.value = ''
       await load()
       // 提交即自动进入分析阶段：模型未就绪时后端返回 422，任务停在源视频阶段并保留原因。
@@ -677,6 +683,7 @@ export default function ImitateVideo() {
   const switchTab = (t: Tab) => {
     setTab(t)
     setSource(null)
+    setSourceDrawerOpen(false)
     setMsg(null)
   }
 
@@ -830,26 +837,46 @@ export default function ImitateVideo() {
           </UiActionRow>
         </div>
 
-        {/* ---- 原片预览 + 元数据：单列纵向 ---- */}
+        {/* V4.171：原片预览 + 元数据移到右侧滑出抽屉；这里只留一个触发入口，不占主布局高度。 */}
         {source && (
-          <UiPanel title="源视频预览与元数据" subtitle={`${source.name || '—'} · ${sourceLabel(source.source)}`}>
-            <UiStack>
-              <video className="ui-video" src={api.fileUrl(source.file || '')} controls playsInline />
-              <div className="ui-kv">
-                <MetaRow label="分辨率" value={source.width && source.height ? `${source.width}×${source.height}` : (source.source === 'upload' ? '建任务时补全' : '未知')} />
-                <MetaRow label="画幅比" value={source.aspect_ratio} />
-                <MetaRow label="时长" value={source.duration_sec ? `${source.duration_sec.toFixed(1)} 秒` : '未知'} />
-                <MetaRow label="帧率" value={source.fps} />
-                <MetaRow label="音轨" value={source.has_audio ? '有' : '无'} />
-                <MetaRow label="大小" value={source.bytes ? `${(source.bytes / 1024 / 1024).toFixed(1)} MB` : '—'} />
-              </div>
-              <UiCheckRow checked={rightsAck} onChange={setRightsAck}>
-                我已获得该视频的使用授权，仅用于学习其创作结构并重新创作（权利声明将留痕）
-              </UiCheckRow>
-            </UiStack>
-          </UiPanel>
+          <UiActionRow>
+            <UiButton block onClick={() => setSourceDrawerOpen(true)}>
+              查看源视频预览与元数据（{source.name || sourceLabel(source.source)}）
+            </UiButton>
+          </UiActionRow>
         )}
       </UiCard>
+
+      {/* ---- V4.171：右侧滑出抽屉 · 源视频预览与元数据（复用 ctd 抽屉样式） ---- */}
+      {sourceDrawerOpen && source && (
+        <>
+          <div className="ctd-mask" onClick={() => setSourceDrawerOpen(false)} />
+          <aside className="ctd" role="dialog" aria-label="源视频预览与元数据">
+            <header className="ctd-head">
+              <div className="ctd-title">源视频预览与元数据</div>
+              <UiButton className="ivsd-close" title="关闭抽屉" onClick={() => setSourceDrawerOpen(false)}>×</UiButton>
+            </header>
+            <div className="ctd-body">
+              <div className="ui-field-hint">{source.name || '—'} · {sourceLabel(source.source)}</div>
+              <UiStack className="ivsd-body-stack">
+                <video className="ui-video" src={api.fileUrl(source.file || '')} controls playsInline />
+                <div className="ui-kv">
+                  <MetaRow label="分辨率" value={source.width && source.height ? `${source.width}×${source.height}` : (source.source === 'upload' ? '建任务时补全' : '未知')} />
+                  <MetaRow label="画幅比" value={source.aspect_ratio} />
+                  <MetaRow label="时长" value={source.duration_sec ? `${source.duration_sec.toFixed(1)} 秒` : '未知'} />
+                  <MetaRow label="帧率" value={source.fps} />
+                  <MetaRow label="音轨" value={source.has_audio ? '有' : '无'} />
+                  <MetaRow label="大小" value={source.bytes ? `${(source.bytes / 1024 / 1024).toFixed(1)} MB` : '—'} />
+                </div>
+                {/* V4.171：权利声明默认确认，隐藏勾选框，仅显示只读标记；rights_ack 仍以 true 留痕。 */}
+                <div className="ui-badge-row">
+                  <span className="ui-badge on">权利声明：已默认确认（仅学习创作结构并重新创作，将留痕）</span>
+                </div>
+              </UiStack>
+            </div>
+          </aside>
+        </>
+      )}
 
       {/* ---- 任务列表：宽表改为纵向卡片 ---- */}
       <UiCard title="任务列表" actions={<UiButton block onClick={() => void load()} disabled={loading}>{loading ? '刷新中…' : '刷新'}</UiButton>}>
