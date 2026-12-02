@@ -99,8 +99,8 @@ export default function ImitateVideo() {
   const [rightsAck, setRightsAck] = useState(false)
   const [specs, setSpecs] = useState<ImitateVideoSpec[]>([])
   const [targetSpecId, setTargetSpecId] = useState('')
-  const [structureFidelity, setStructureFidelity] = useState('medium')
-  const [language, setLanguage] = useState('')
+  const [structureFidelity, setStructureFidelity] = useState('high')
+  const [language, setLanguage] = useState('')   // 空值 = 跟随原片
   const [creating, setCreating] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
@@ -139,9 +139,17 @@ export default function ImitateVideo() {
 
   useEffect(() => { void load() }, [load])
 
+  // V4.154：媒体平台默认选中 Meta · Stories/Reels；规格由后端 media_spec_library 下发，
+  // 前端不写死像素，只按平台/版位名称匹配默认项。
   useEffect(() => {
     void imitateVideoApi.videoSpecs()
-      .then(r => setSpecs(r?.items || []))
+      .then(r => {
+        const list = r?.items || []
+        setSpecs(list)
+        setTargetSpecId(prev => prev || (list.find((s: ImitateVideoSpec) =>
+          /meta/i.test(s.platform || '') && /stories|reels/i.test(`${s.ad_product || ''} ${(s.aspect_ratios || []).join(' ')}`)
+        ) || list.find((s: ImitateVideoSpec) => /meta/i.test(s.platform || '')))?.spec_id || '')
+      })
       .catch(() => setSpecs([]))
   }, [])
 
@@ -396,19 +404,33 @@ export default function ImitateVideo() {
         name: taskName.trim() || source.name || '',
         rights_ack: rightsAck,
         options: {
+          // V4.154：一次提交后自动串联「解析 → 分析脚本 → 创作脚本」，
+          // 用户只需在脚本就绪后点「确认生成」。仅为任务标记，不触发付费分支。
+          auto_pipeline: true,
           target_spec_id: targetSpecId,
           target_platform: spec?.platform || '',
           target_ad_product: spec?.ad_product || '',
           target_aspect_ratio: (spec?.aspect_ratios || [])[0] || '',
           structure_fidelity: structureFidelity,
-          language: language.trim(),
+          language: language.trim() || '跟随原片',
         },
       })
-      setMsg({ kind: 'ok', text: `任务已创建：${r.job_id}（本步不产生费用）` })
+      setMsg({ kind: 'ok', text: `任务已提交：${r.job_id}，系统正在自动解析原视频并生成脚本（本步不产生费用）` })
       setSource(null)
       setTaskName(''); setUrl(''); setRightsAck(false)
       if (fileRef.current) fileRef.current.value = ''
       await load()
+      // 提交即自动进入分析阶段：模型未就绪时后端返回 422，任务停在源视频阶段并保留原因。
+      try {
+        const a: any = await imitateVideoApi.analyze(r.job_id)
+        setMsg({ kind: 'ok', text: a?.cached
+          ? '任务已提交，命中缓存：分析与创作脚本将自动生成，稍后点击「确认生成」。'
+          : '任务已提交，系统正在自动解析原视频并生成分析/创作脚本，完成后会显示「确认生成」。' })
+        await load()
+      } catch (e: any) {
+        setMsg({ kind: 'err', text: `任务已创建（${r.job_id}），但自动解析未启动：${e?.message || '模型未就绪'}。请在系统设置中测试对应模型后重试。` })
+        await load()
+      }
     } catch (e: any) {
       setMsg({ kind: 'err', text: e?.message || '创建任务失败' })
     } finally {
@@ -429,57 +451,66 @@ export default function ImitateVideo() {
       {/* ---- 新建任务：从上到下的单列表单 ---- */}
       <UiCard title="新建任务 · 源视频" subtitle="链接或上传专业投放视频，系统学习其创作结构后重新演绎。">
         <div className="ui-form">
-          <UiFormRow label="参考来源">
-            <UiActionRow inline>
-              <UiButton block active={tab === 'url'} onClick={() => switchTab('url')}>视频链接</UiButton>
-              <UiButton block active={tab === 'upload'} onClick={() => switchTab('upload')}>本地上传</UiButton>
-            </UiActionRow>
-          </UiFormRow>
+          {/* V4.154：二选一来源切换与名称同一行；字段两两成组，避免纵向过度拉长。 */}
+          <div className="ui-form-grid">
+            <UiFormRow label="参考来源">
+              <UiActionRow inline className="ui-segmented">
+                <UiButton block active={tab === 'url'} onClick={() => switchTab('url')}>视频链接</UiButton>
+                <UiButton block active={tab === 'upload'} onClick={() => switchTab('upload')}>本地上传</UiButton>
+              </UiActionRow>
+            </UiFormRow>
+
+            <UiFormRow label="任务名称" htmlFor="iv-task-name">
+              <UiInput id="iv-task-name" value={taskName} onChange={e => setTaskName(e.target.value)}
+                placeholder="可选，默认取源视频名" />
+            </UiFormRow>
+          </div>
 
           {tab === 'url' ? (
-            <UiFormRow label="视频直链" hint="仅支持 http/https 直链，文件不超过 200MB。">
+            <UiFormRow label="视频直链" hint="仅支持 http/https 直链，文件不超过 200MB；获取后即可提交。">
               <UiInput placeholder="粘贴视频直链" value={url} onChange={e => setUrl(e.target.value)} />
-              <UiButton variant="primary" block onClick={() => void acquireUrl()} disabled={acquiring}>
-                {acquiring ? '获取中…' : '获取源视频'}
-              </UiButton>
             </UiFormRow>
           ) : (
-            <UiFormRow label="本地视频" hint="支持 MP4 / MOV / WEBM / M4V，文件不超过 200MB。">
+            <UiFormRow label="本地视频" hint="支持 MP4 / MOV / WEBM / M4V，文件不超过 200MB；上传后即可提交。">
               <UiInput ref={fileRef} type="file" className="ui-file"
                 accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.m4v"
                 onChange={e => { const f = e.target.files?.[0]; if (f) void uploadFile(f) }} />
             </UiFormRow>
           )}
 
-          <UiFormRow label="任务名称" htmlFor="iv-task-name">
-            <UiInput id="iv-task-name" value={taskName} onChange={e => setTaskName(e.target.value)}
-              placeholder="可选，默认取源视频名" />
-          </UiFormRow>
+          <div className="ui-form-grid">
+            <UiFormRow label="媒体平台" htmlFor="iv-target-spec">
+              <UiSelect id="iv-target-spec" value={targetSpecId} onChange={e => setTargetSpecId(e.target.value)}>
+                <option value="">请选择平台 + 版位</option>
+                {specs.map(s => (
+                  <option key={s.spec_id} value={s.spec_id}>{specLabel(s)}</option>
+                ))}
+              </UiSelect>
+            </UiFormRow>
 
-          <UiFormRow label="目标投放规格" htmlFor="iv-target-spec">
-            <UiSelect id="iv-target-spec" value={targetSpecId} onChange={e => setTargetSpecId(e.target.value)}>
-              <option value="">请选择平台 + 版位</option>
-              {specs.map(s => (
-                <option key={s.spec_id} value={s.spec_id}>{specLabel(s)}（{s.verification_label || s.verification}）</option>
-              ))}
-            </UiSelect>
-          </UiFormRow>
+            <UiFormRow label="类型" htmlFor="iv-fidelity">
+              <UiSelect id="iv-fidelity" value={structureFidelity} onChange={e => setStructureFidelity(e.target.value)}>
+                <option value="high">高（逐镜保留）</option>
+                <option value="medium">中（保留钩子/CTA）</option>
+                <option value="low">低（仅叙事骨架）</option>
+              </UiSelect>
+            </UiFormRow>
 
-          <UiFormRow label="结构保持度" htmlFor="iv-fidelity">
-            <UiSelect id="iv-fidelity" value={structureFidelity} onChange={e => setStructureFidelity(e.target.value)}>
-              <option value="high">高（逐镜保留）</option>
-              <option value="medium">中（保留钩子/CTA）</option>
-              <option value="low">低（仅叙事骨架）</option>
-            </UiSelect>
-          </UiFormRow>
+            <UiFormRow label="语言" htmlFor="iv-language">
+              <UiSelect id="iv-language" value={language} onChange={e => setLanguage(e.target.value)}>
+                <option value="">跟随原片</option>
+                <option value="en">英文</option>
+                <option value="zh">中文</option>
+              </UiSelect>
+            </UiFormRow>
+          </div>
 
-          <UiFormRow label="目标语言" htmlFor="iv-language">
-            <UiSelect id="iv-language" value={language} onChange={e => setLanguage(e.target.value)}>
-              <option value="">跟随原片</option>
-              <option value="en">英文</option>
-              <option value="zh">中文</option>
-            </UiSelect>
-          </UiFormRow>
+          <UiActionRow>
+            <UiButton variant="primary" block disabled={!source || creating || acquiring}
+              onClick={() => void createJob()}>
+              {creating ? '提交中…' : '提交并自动解析'}
+            </UiButton>
+          </UiActionRow>
         </div>
 
         {/* ---- 原片预览 + 元数据：单列纵向 ---- */}
@@ -498,9 +529,6 @@ export default function ImitateVideo() {
               <UiCheckRow checked={rightsAck} onChange={setRightsAck}>
                 我已获得该视频的使用授权，仅用于学习其创作结构并重新创作（权利声明将留痕）
               </UiCheckRow>
-              <UiButton variant="primary" block onClick={() => void createJob()} disabled={creating}>
-                {creating ? '创建中…' : '确认源视频并创建任务'}
-              </UiButton>
             </UiStack>
           </UiPanel>
         )}
@@ -525,34 +553,34 @@ export default function ImitateVideo() {
                   <MetaRow label="画幅 / 时长" value={[t.aspect_ratio, t.duration_sec ? `${t.duration_sec.toFixed(1)}s` : ''].filter(Boolean).join(' / ') || '—'} />
                   <MetaRow label="创建时间" value={t.created_at} />
                 </div>
+                {/* V4.154：全自动流水线——卡片只展示进度与「确认生成」，不再要求用户逐阶段触发。 */}
                 <UiStack gap="tight">
                   {t.source_file && (
                     <UiLinkButton block href={imitateVideoApi.sourceUrl(t.job_id)} target="_blank" rel="noreferrer">预览原片</UiLinkButton>
                   )}
-                  {t.analysis_script_id ? (
-                    <UiButton block onClick={() => void openScript(t)}>查看分析脚本{t.analysis_cached ? '（缓存）' : ''}</UiButton>
-                  ) : t.stage === 'analysis_pending' ? (
-                    <div className="ui-badge">分析脚本生成中…</div>
-                  ) : t.stage === 'analysis_unavailable' ? (
-                    <UiButton block disabled={!!analyzingId} onClick={() => void triggerAnalyze(t)}>重试分析</UiButton>
+                  {t.stage === 'awaiting_confirm' ? (
+                    <>
+                      <UiButton block onClick={() => void openCreation(t)}>查看创作脚本</UiButton>
+                      <UiButton variant="primary" block disabled={!!confirmingId}
+                        onClick={() => void confirmCreation(t)}>
+                        {confirmingId === t.job_id ? '确认中…' : '确认生成'}
+                      </UiButton>
+                    </>
+                  ) : t.creation_status === 'confirmed' || t.stage === 'creation_confirmed' ? (
+                    <UiButton block onClick={() => void openCreation(t)}>已确认 · 查看创作脚本</UiButton>
+                  ) : t.creation_script_id ? (
+                    <UiButton block onClick={() => void openCreation(t)}>查看创作脚本（生成中）</UiButton>
+                  ) : t.stage === 'analysis_pending' || t.stage === 'creation_pending' ? (
+                    <div className="ui-badge on">正在自动解析并生成脚本…</div>
+                  ) : t.stage === 'analysis_unavailable' || t.stage === 'creation_unavailable' ? (
+                    <UiButton block disabled={!!(analyzingId || creatingScriptId)}
+                      onClick={() => void (t.stage === 'creation_unavailable' ? triggerCreation(t) : triggerAnalyze(t))}>
+                      重试自动解析
+                    </UiButton>
                   ) : t.stage === 'source_acquiring' ? (
                     <UiButton block disabled={!!analyzingId} onClick={() => void triggerAnalyze(t)}>
-                      {analyzingId === t.job_id ? '提交中…' : '生成分析脚本'}
+                      {analyzingId === t.job_id ? '提交中…' : '继续自动解析'}
                     </UiButton>
-                  ) : null}
-
-                  {t.creation_script_id ? (
-                    <UiButton block onClick={() => void openCreation(t)}>查看/确认创作脚本{t.creation_status === 'confirmed' ? '（已确认）' : ''}</UiButton>
-                  ) : t.stage === 'creation_pending' ? (
-                    <div className="ui-badge">创作脚本生成中…</div>
-                  ) : t.stage === 'creation_unavailable' ? (
-                    <UiButton block disabled={!!creatingScriptId} onClick={() => void triggerCreation(t)}>重试创作脚本</UiButton>
-                  ) : t.stage === 'analysis_ready' ? (
-                    <UiButton block disabled={!!creatingScriptId} onClick={() => void triggerCreation(t)}>
-                      {creatingScriptId === t.job_id ? '提交中…' : '生成创作脚本'}
-                    </UiButton>
-                  ) : t.stage === 'awaiting_confirm' ? (
-                    <UiButton block onClick={() => void openCreation(t)}>去确认创作脚本</UiButton>
                   ) : null}
                 </UiStack>
               </div>
@@ -709,7 +737,7 @@ export default function ImitateVideo() {
                     </UiCheckRow>
                     <UiButton variant="primary" block disabled={!feeAck || !!confirmingId}
                       onClick={() => void confirmCreation(creationTask)}>
-                      {confirmingId ? '确认中…' : '确认并冻结脚本'}
+                      {confirmingId ? '确认中…' : '确认生成'}
                     </UiButton>
                   </UiStack>
                 </UiPanel>

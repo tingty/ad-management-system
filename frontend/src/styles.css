@@ -2747,7 +2747,14 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
 .ui-card-title { margin: 0; font-size: 15px; font-weight: 700; color: var(--text, #1f2937); }
 .ui-card-subtitle { font-size: 12.5px; line-height: 1.6; color: var(--muted, #6b7280); }
 .ui-form { display: flex; flex-direction: column; gap: var(--ui-gap); }
+/* V4.154：字段按语义两两成组；窄屏自动回到单列，空间小的控件不再各占整行。 */
+.ui-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ui-gap); align-items: start; }
+.ui-form-grid > .ui-form-row { min-width: 0; }
+@media (max-width: 720px) { .ui-form-grid { grid-template-columns: 1fr; } }
 .ui-form-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+/* V4.154：来源二选一紧凑分段控件 */
+.ui-segmented.ui-action-row.inline { gap: 6px; }
+.ui-segmented.ui-action-row.inline .ui-btn { flex: 1 1 0; min-width: 0; padding-left: 8px; padding-right: 8px; }
 .ui-field-label { font-size: 13px; font-weight: 600; color: var(--text, #1f2937); text-align: left; }
 .ui-field-hint { font-size: 12px; line-height: 1.5; color: var(--muted, #6b7280); }
 .ui-input, .ui-select, .ui-textarea { width: 100%; box-sizing: border-box; }

@@ -1,0 +1,64 @@
+# -*- coding: utf-8 -*-
+"""V4.154 · 模仿创作视频界面布局与自动流水线专项测试。
+
+覆盖：二选一来源、字段重命名与默认值、两两成组布局、一次提交自动串联
+分析→创作脚本→确认闸门，且全程不进入任何付费提交分支。
+"""
+import os
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+class TestImitateUiV4154(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.page = _read("frontend/src/pages/ImitateVideo.tsx")
+        cls.css = _read("frontend/src/styles.css")
+        cls.video = _read("backend/imitate_video.py")
+        cls.tasks = _read("backend/creative_tasks.py")
+
+    def test_01_source_toggle_and_defaults(self):
+        self.assertIn("UiButton block active={tab === 'url'}", self.page)
+        self.assertIn("UiButton block active={tab === 'upload'}", self.page)
+        self.assertIn("useState('high')", self.page)  # 类型默认高
+        self.assertIn("跟随原片", self.page)          # 语言默认跟随原片
+        self.assertIn("媒体平台", self.page)
+        self.assertIn("/stories|reels/i", self.page)  # Meta 默认匹配规则
+
+    def test_02_compact_grouped_layout(self):
+        self.assertIn("ui-form-grid", self.page)
+        self.assertIn("ui-form-grid { display: grid", self.css)
+        self.assertIn("grid-template-columns: repeat(2", self.css)
+        self.assertIn("@media (max-width: 720px)", self.css)
+        self.assertIn("ui-segmented", self.css)
+
+    def test_03_one_click_flow(self):
+        self.assertIn("提交并自动解析", self.page)
+        self.assertIn("auto_pipeline: true", self.page)
+        self.assertIn("确认生成", self.page)
+        # 任务卡片不再出现手动逐阶段触发按钮（脚本区空状态提示文案不算触发入口）
+        self.assertNotIn('onClick={() => void triggerAnalyze(t)}>生成分析脚本', self.page)
+        self.assertNotIn('onClick={() => void triggerCreation(t)}>', self.page)
+
+    def test_04_auto_pipeline_contract(self):
+        self.assertIn('"auto_pipeline": bool(opt.get("auto_pipeline"))', self.video)
+        self.assertIn('(job.request_json or {}).get("auto_pipeline")', self.tasks)
+        self.assertIn('"creation_pending", "queued"', self.tasks)
+        self.assertIn("awaiting_confirm", self.tasks)
+
+    def test_05_no_paid_fields_in_auto_pipeline(self):
+        # 自动流水线只在分析/创作脚本分支推进，不设置任何 provider 计费字段
+        block = self.tasks[self.tasks.index("V4.154：一次提交的全自动流水线"):]
+        block = block[:block.index("job.updated_at = _now()")]
+        for banned in ("submit_job", "provider_config_id", "provider_task_id"):
+            self.assertNotIn(banned, block)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

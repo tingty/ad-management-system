@@ -651,7 +651,41 @@ async def _drive(db: Session, job: GenerationJob) -> None:
             job.error_code, job.error_stage = "ANALYSIS_UNAVAILABLE", "analysis"
             job.error_message = str(result.get("reason") or "分析不可用")[:500]
             job.error_action = "请先在「系统设置 → 大模型配置」完成 analysis 用途测试并通过后重试"
-        job.next_poll_at = None   # 停在本阶段，禁止空转轮询；由用户触发 V4.148 创作阶段
+
+        # V4.154：一次提交的全自动流水线。分析成功后若任务带 auto_pipeline 标记，
+        # 校验创作前置（分析脚本 + 规格 + 文案模型门）后立即推进到 creation_pending，
+        # 由 worker 同一条租约链路继续生成 C1–C8，最终停在 awaiting_confirm 等用户确认。
+        # 校验不通过只标记 creation_unavailable，绝不进入任何视频提交/付费分支。
+        if (result.get("status") == "ok" and (job.request_json or {}).get("auto_pipeline")):
+            try:
+                import imitate_creation_script as ics
+                from models import SystemState
+                _gate = (db.query(SystemState)
+                         .filter(SystemState.key == "imitate_creation_enabled").first())
+                if _gate and str(_gate.value) == "0":
+                    raise RuntimeError("创作脚本模块已关闭")
+                req = dict(job.request_json or {})
+                sid = str((job.result_json or {}).get("analysis_script_id") or "")
+                if not sid:
+                    raise RuntimeError("分析脚本未落库")
+                if not req.get("target_spec_id") and not str(req.get("target_platform") or "").strip():
+                    raise RuntimeError("未选择媒体平台")
+                missing = ics.creation_model_gate(db)
+                if missing:
+                    raise RuntimeError("文案模型未就绪：" + ",".join(map(str, missing)))
+                job.stage, job.status = "creation_pending", "queued"
+                job.progress = 50
+                job.next_poll_at = _now()
+                job.result_json = {**(job.result_json or {}),
+                                   "creation_status": "pending", "creation_cached": False}
+            except Exception as exc:
+                job.stage, job.status = "creation_unavailable", "needs_attention"
+                job.error_code, job.error_stage = "CREATION_UNAVAILABLE", "creation"
+                job.error_message = str(exc)[:500]
+                job.error_action = "请在「系统设置 → 大模型配置」完成文案模型测试后重试"
+                job.next_poll_at = None
+        else:
+            job.next_poll_at = None   # 非自动任务停在本阶段，禁止空转轮询
         job.updated_at = _now()
         db.commit()
         return

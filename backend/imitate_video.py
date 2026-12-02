@@ -181,6 +181,9 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
         "target_duration": opt.get("target_duration") or "",
         "structure_fidelity": (opt.get("structure_fidelity") or "medium")[:16],
         "language": (opt.get("language") or "")[:32],
+        # V4.154：一次提交后自动串联「分析 → 创作脚本 → 待确认」。
+        # 仅作为任务标记；不设置任何 provider 字段，worker 分析/创作分支均不计费。
+        "auto_pipeline": bool(opt.get("auto_pipeline")),
     }
     job = GenerationJob(
         job_id=job_id,
