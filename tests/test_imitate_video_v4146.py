@@ -233,7 +233,7 @@ class TestEndpointsAndFrontend(unittest.TestCase):
                   encoding="utf-8") as f:
             ui = f.read()
         for token in ("视频链接", "本地上传", "<video", "rightsAck",
-                      "fetchSource", "createJob", "sourceUrl"):
+                      "fetchSource", "createJob", "fetchAuthBlob"):
             self.assertIn(token, ui)
         with open(os.path.join(ROOT, "frontend", "src", "api.ts"), encoding="utf-8") as f:
             api = f.read()

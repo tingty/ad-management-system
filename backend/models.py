@@ -133,6 +133,8 @@ class GenerationJob(Base):
     provider_model = Column(String(128), nullable=True)
     provider_task_id = Column(String(200), nullable=True, index=True)  # 供应商任务号（拿片/续查的唯一凭据）
     provider_request_id = Column(String(200), nullable=True)     # 脱敏请求追踪号，只做取证
+    # V4.175/R17：供应商受理时刻。渲染等待期限只认这个时刻，绝不拿任务创建时间当渲染起点。
+    provider_submitted_at = Column(DateTime, nullable=True, index=True)
     next_poll_at = Column(DateTime, nullable=True, index=True)   # 下一次该被 worker 领取的时间
     heartbeat_at = Column(DateTime, nullable=True)
     lease_until = Column(DateTime, nullable=True, index=True)    # 租约：避免多 worker 重复消费

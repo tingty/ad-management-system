@@ -83,7 +83,9 @@ class TestDeliveryContractV4166(unittest.TestCase):
     def test_05_download_button(self):
         self.assertIn("下载成片", self.page)
         self.assertIn("downloadFile", self.page)
-        self.assertIn("/download`)}>", self.page)
+        # V4.175/R15：点击走带状态机的 downloadVideo，失败可重试。
+        self.assertIn("downloadVideo(t)", self.page)
+        self.assertIn("/download`)", self.page)
 
     def test_06_target_duration_not_max(self):
         self.assertNotIn('c1.get("duration_max") or req.get("target_duration") or 15', self.bridge)

@@ -1049,6 +1049,28 @@ export async function downloadFile(path: string): Promise<void> {
   URL.revokeObjectURL(url)
 }
 
+/** V4.175/R14：带 Authorization 取媒体 Blob，供 <video> 用 object URL 播放；绝不改公开路径。 */
+export async function fetchAuthBlob(path: string): Promise<Blob> {
+  const token = getToken()
+  const res = await fetch(API_BASE + path, {
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  })
+  if (res.status === 401) {
+    clearToken()
+    window.dispatchEvent(new Event('admb:unauthorized'))
+    throw Object.assign(new Error('未登录或登录已过期'), { status: 401 })
+  }
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '')
+    const message = res.status === 403 ? '无权限访问该媒体'
+      : res.status === 410 ? '媒体授权已过期'
+        : res.status === 404 ? '媒体文件缺失'
+          : `媒体读取失败（${res.status}）：${detail.slice(0, 160)}`
+    throw Object.assign(new Error(message), { status: res.status, detail })
+  }
+  return res.blob()
+}
+
 /**
  * V4.76 视频出片异步化：提交任务 → 轮询状态 → 返回结果（结构与同步接口完全一致）。
  *
@@ -1809,6 +1831,18 @@ export interface ImitateTask {
   /* V4.157 / 需求2：五阶段工作流进度（服务端按 stage/status 推导，前端不自行推断） */
   workflow_step?: number
   workflow_label?: string
+  /* V4.175/R16：服务端统一下发的终态事实，前端只展示不推断 */
+  phase?: string
+  reason?: string
+  retry_action?: string
+  can_download?: boolean
+  can_poll?: boolean
+  deliverable_grade?: string
+  evidence_gate?: string
+  provider_submitted_at?: string
+  render_wait_sec?: number | null
+  total_elapsed_sec?: number
+  frozen_material?: Record<string, any>
   render_status?: string
   final_video_url?: string
   final_video_spec?: Record<string, any>

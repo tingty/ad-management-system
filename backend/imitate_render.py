@@ -16,7 +16,10 @@ from __future__ import annotations
 import copy
 from typing import Optional
 
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
+
+from models import GenerationJob
 
 # 防线纯函数（与 routers._cw_video_request_build 同源，避免出片口径漂移）
 from brand_lexicon import build_lexicon, render_lexicon_block, build_text_overlay
@@ -30,6 +33,40 @@ from imitate_creative_brief import validate_migration
 
 # 桥接前的合规闸门：创作脚本 C7 的 blocking_issues 必须为空（确认时已校验，这里二次确认）
 BRIDGE_VERSION = "imitate-render/1.2"
+
+
+def claim_render_submission(db: Session, job, *, idem_key: str, request_json: dict,
+                            result_json: dict, provider_config_id: int,
+                            provider_model: str, now) -> bool:
+    """V4.175/R18：把 creation_confirmed 原子推进到 submitting，只允许成功一次。
+
+    单纯「先查再写」在并发请求下会重复提交供应商。这里用条件 UPDATE 做 claim：
+    同一任务、同一确认阶段、幂等键为空或等于本次键时才落库；多连接并发只有一条命中。
+    """
+    values = {
+        "idempotency_key": idem_key,
+        "request_json": request_json,
+        "result_json": result_json,
+        "provider_config_id": provider_config_id,
+        "provider_model": provider_model,
+        "stage": "submitting",
+        "status": "queued",
+        "next_poll_at": now,
+        "error_code": None,
+        "error_stage": None,
+        "error_message": None,
+        "error_action": None,
+        "updated_at": now,
+    }
+    stmt = (update(GenerationJob)
+            .where(GenerationJob.job_id == getattr(job, "job_id", ""))
+            .where(GenerationJob.stage == "creation_confirmed")
+            .where(or_(GenerationJob.idempotency_key.is_(None),
+                       GenerationJob.idempotency_key == idem_key))
+            .values(**values))
+    result = db.execute(stmt)
+    db.commit()
+    return int(result.rowcount or 0) == 1
 
 
 def build_render_snapshot(db: Session, job) -> dict:
@@ -260,8 +297,14 @@ def build_render_snapshot(db: Session, job) -> dict:
     parts.append(render_video_text_guard_block(text_guard))
     prompt = "\n".join(parts)
 
+    # V4.175/R19：meta 不再用固定名冒充真实产品身份；交付等级读取 evidence_gate。
+    _prod_facts = [str(f.get("value") or "")[:60] for f in (_ctx.get("user_facts") or [])
+                   if isinstance(f, dict) and f.get("value")]
+    _meta_product = _prod_facts[0] if _prod_facts else "结构演绎（无确定产品身份）"
     meta = {
-        "product": "模仿创作视频",
+        "product": _meta_product,
+        "evidence_gate": str(evidence_analysis.get("evidence_gate") or "needs_input"),
+        "creation_context": _ctx,
         "headline": plan.get("hook") or "模仿创作",
         "cta": plan.get("cta") or "立即下载",
         "spec": "1080x1920" if aspect == "9:16" else ("1080x1080" if aspect == "1:1" else "1920x1080"),

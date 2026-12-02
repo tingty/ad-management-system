@@ -39,7 +39,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   api, imitateVideoApi, ImitateTask, ImitateSource,
-  ImitateAnalysisScript, ImitateCreationScript, ImitateVideoSpec, extractVideoUrl, downloadFile,
+  ImitateAnalysisScript, ImitateCreationScript, ImitateVideoSpec, extractVideoUrl,
+  downloadFile, fetchAuthBlob,
 } from '../api'
 import {
   UiActionRow, UiButton, UiCard, UiCheckRow, UiFormRow, UiInput,
@@ -66,12 +67,20 @@ const STAGE_LABEL: Record<string, string> = {
   awaiting_confirm: '待确认', creation_confirmed: '已确认待生成',
   planning: '创作策划', submitting: '提交中', provider_pending: '模型生成中',
   downloading: '下载校验中', validating: '复核中', completed: '已完成',
+  canceled: '已停止', cancelled: '已停止',
 }
 
 const STATUS_LABEL: Record<string, string> = {
   queued: '排队中', running: '进行中', succeeded: '已完成',
-  needs_attention: '需关注', failed: '失败', cancelled: '已取消',
+  needs_attention: '需关注', failed: '失败', canceled: '已停止', cancelled: '已停止',
 }
+
+const GRADE_LABEL: Record<string, string> = {
+  ok: '可投放成品', draft: '草稿 · 待人工核对', noncompliant: '不合格 · 仅供核对',
+}
+
+// V4.175/R13：确认区如实列出本版真实能力，不把「已保存参考」暗示为已生效视觉约束。
+const CAPABILITY_NOTICE = '本次真实能力：整片 prompt 提交；未实现逐镜拼接、首帧图生视频与配音。产品图仅保存为参考，未参与视觉约束。'
 
 /* V4.157 / 需求2：五阶段工作流定义。step 由服务端 task.workflow_step 下发，
  * 前端只用它决定展示样式，不自行推断阶段（服务端是唯一事实）。 */
@@ -214,6 +223,11 @@ export default function ImitateVideo() {
   const [creatingScriptId, setCreatingScriptId] = useState('')
   const [confirmingId, setConfirmingId] = useState('')
   const [feeAck, setFeeAck] = useState(false)
+  // V4.175/R14–R15：原片预览走带鉴权 Blob；下载状态与失败原因在页面内闭环。
+  const [sourcePreviewUrl, setSourcePreviewUrl] = useState('')
+  const [sourcePreviewError, setSourcePreviewError] = useState('')
+  const [downloadingId, setDownloadingId] = useState('')
+  const [downloadFailedId, setDownloadFailedId] = useState('')
   const [commercialOptions, setCommercialOptions] = useState<Record<string, boolean>>({
     brand: false, copy: false, sales: false, promotion: false,
   })
@@ -252,8 +266,12 @@ export default function ImitateVideo() {
   const ACTIVE_STAGES = ['source_acquiring', 'analysis_pending', 'creation_pending',
     'submitting', 'provider_pending', 'downloading', 'validating']
   useEffect(() => {
-    if (!items.some(t => ACTIVE_STAGES.includes(t.stage || ''))) return
-    const id = window.setInterval(() => { void load() }, 4000)
+    // V4.175/R16：服务端下发 can_poll，只有真正可推进的任务才轮询；
+    // 停态保留当前界面内容，不再每 4 秒清空消息和编辑草稿。
+    const hasActive = items.some(t => (typeof t.can_poll === 'boolean'
+      ? t.can_poll : ACTIVE_STAGES.includes(t.stage || '')))
+    if (!hasActive) return
+    const id = window.setInterval(() => { void load(true) }, 4000)
     return () => window.clearInterval(id)
   }, [items, load])
 
@@ -808,6 +826,57 @@ export default function ImitateVideo() {
     setScriptTask(null); setScript(null)
   }
 
+  // V4.175/R14：<video> 不会自动带 Bearer；改为带鉴权 fetch → Blob → object URL，
+  // 切换任务/卸载时 revoke；无权限、过期、文件缺失分别给可执行提示。
+  useEffect(() => {
+    if (!visibleTask?.source_file) {
+      setSourcePreviewUrl('')
+      setSourcePreviewError('')
+      return
+    }
+    let alive = true
+    let objectUrl = ''
+    setSourcePreviewUrl('')
+    setSourcePreviewError('')
+    fetchAuthBlob(`/api/imitate-video/jobs/${encodeURIComponent(visibleTask.job_id)}/source`)
+      .then(blob => {
+        if (!alive) return
+        objectUrl = URL.createObjectURL(blob)
+        setSourcePreviewUrl(objectUrl)
+      })
+      .catch((e: any) => {
+        if (!alive) return
+        const text = e?.status === 403 || e?.status === 401 ? '无权限预览原片，请确认当前账号是否为任务 owner'
+          : e?.status === 410 ? '原片授权已过期，请重新上传或重新生成链接'
+            : e?.status === 404 ? '原片文件缺失，请重新上传参考视频'
+              : e?.message || '原片预览失败'
+        setSourcePreviewError(text)
+      })
+    return () => {
+      alive = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [visibleTask?.job_id, visibleTask?.source_file])
+
+  // V4.175/R15：下载失败必须回到页面消息与按钮状态，保留一次点击重试入口。
+  const downloadVideo = async (t: ImitateTask) => {
+    if (downloadingId) return
+    setDownloadingId(t.job_id)
+    setDownloadFailedId('')
+    setMsg(null)
+    try {
+      await downloadFile(`/api/imitate-video/jobs/${encodeURIComponent(t.job_id)}/download`)
+      setMsg({ kind: 'ok', text: '成片已下载，请核对时长、编码与比例后再投放。' })
+    } catch (e: any) {
+      setDownloadFailedId(t.job_id)
+      setMsg({ kind: 'err', text: e?.status === 403 ? '无权限下载该成片'
+        : e?.status === 404 ? '成片文件缺失，请保留任务记录并联系管理员'
+          : e?.message || '下载失败，请重试' })
+    } finally {
+      setDownloadingId('')
+    }
+  }
+
   return (
     <div className="ui-page">
       {msg && <div className={`ui-message ${msg.kind === 'err' ? 'err' : 'ok'}`}>{msg.text}</div>}
@@ -1058,13 +1127,36 @@ export default function ImitateVideo() {
                 {/* V4.157 / 需求2：五阶段工作流进度（服务端 stage/status 唯一推导） */}
                 <WorkflowSteps step={t.workflow_step || 1} status={t.status} />
 
+                {/* V4.175/R16：终态原因、下一步动作与冻结资料都来自任务本身 */}
+                {(t.reason || t.retry_action) && (
+                  <div className="ui-message err">
+                    {t.reason || '当前任务需要人工处理'}{t.retry_action ? ` · ${t.retry_action}` : ''}
+                  </div>
+                )}
+                <details className="ui-script-details">
+                  <summary>冻结资料与版本（本任务，不含顶部未提交表单）</summary>
+                  <div className="ui-kv">
+                    <MetaRow label="阶段" value={t.phase || t.stage || '—'} />
+                    <MetaRow label="产品简报状态" value={t.frozen_material?.product_brief_status || 'needs_input'} />
+                    <MetaRow label="分析脚本" value={t.frozen_material?.analysis_script_id || '—'} />
+                    <MetaRow label="创作脚本" value={t.frozen_material?.creation_script_id || '—'} />
+                    <MetaRow label="目标时长" value={t.frozen_material?.target_duration_sec ? `${t.frozen_material.target_duration_sec}s` : '—'} />
+                  </div>
+                </details>
+
                 <UiStack gap="tight">
                   {/* ① 原视频分析：直接预览原片 */}
                   <details className="ui-script-details" open>
                     <summary>① 原视频分析 · {t.aspect_ratio || '画幅未知'}{t.duration_sec ? ` · ${t.duration_sec.toFixed(1)}s` : ''}</summary>
                     <div className="ui-workflow-panel">
                       {t.source_file ? (
-                        <video className="ui-video" src={imitateVideoApi.sourceUrl(t.job_id)} controls playsInline />
+                        sourcePreviewError ? (
+                          <div className="ui-message err">原片预览不可用：{sourcePreviewError}</div>
+                        ) : sourcePreviewUrl ? (
+                          <video className="ui-video" src={sourcePreviewUrl} controls playsInline />
+                        ) : (
+                          <div className="ui-field-hint">原片鉴权读取中…</div>
+                        )
                       ) : (
                         <div className="ui-empty">原片文件缺失</div>
                       )}
@@ -1141,7 +1233,7 @@ export default function ImitateVideo() {
                         </UiStack>
                       ) : t.stage === 'awaiting_confirm' ? (
                         <UiStack gap="tight">
-                          <div className="ui-field-hint">脚本已就绪，确认授权后将开始整片生成（将产生费用）。</div>
+                          <div className="ui-field-hint">脚本已就绪，确认授权后将开始整片生成（将产生费用）。{CAPABILITY_NOTICE}</div>
                           <UiCheckRow checked={feeAck} onChange={setFeeAck}>
                             我已知晓成本预估与合规标注，确认并按此脚本开始出片（将产生费用）
                           </UiCheckRow>
@@ -1174,16 +1266,23 @@ export default function ImitateVideo() {
                       {t.final_video_url ? (
                         <UiStack gap="tight">
                           <video className="ui-video" src={api.fileUrl(t.final_video_url)} controls playsInline />
-                          {/* V4.166/F10：鉴权下载入口，沿用当前流程任务与 owner 校验 */}
-                          <UiButton block onClick={() => void downloadFile(
-                            `/api/imitate-video/jobs/${encodeURIComponent(t.job_id)}/download`)}>
-                            下载成片
+                          {/* V4.175/R15：下载中禁用、失败保留原因并可直接重试 */}
+                          <UiButton block disabled={!!downloadingId}
+                            onClick={() => void downloadVideo(t)}>
+                            {downloadingId === t.job_id ? '下载中…'
+                              : downloadFailedId === t.job_id ? '重试下载' : '下载成片'}
                           </UiButton>
+                          {t.can_download === false && (
+                            <div className="ui-field-hint">当前成片不可下载，请先按提示处理任务状态。</div>
+                          )}
                           <div className="ui-kv">
                             <MetaRow label="比例" value={t.final_video_spec?.aspect || '—'} />
                             <MetaRow label="时长" value={t.final_video_spec?.duration_sec ? `${Number(t.final_video_spec.duration_sec).toFixed(1)} 秒` : '—'} />
                             <MetaRow label="时长来源" value={t.final_video_spec?.duration_source || '—'} />
                             <MetaRow label="交付状态" value={t.final_video_spec?.delivery_status || '—'} />
+                            <MetaRow label="交付等级" value={t.deliverable_grade ? (GRADE_LABEL[t.deliverable_grade] || t.deliverable_grade) : '—'} />
+                            <MetaRow label="渲染等待" value={t.render_wait_sec != null ? `${t.render_wait_sec} 秒` : '历史任务无受理时刻'} />
+                            <MetaRow label="总耗时" value={t.total_elapsed_sec != null ? `${t.total_elapsed_sec} 秒` : '—'} />
                           </div>
                         </UiStack>
                       ) : (
@@ -1357,6 +1456,7 @@ export default function ImitateVideo() {
               {creationTask.stage === 'awaiting_confirm' && (
                 <UiPanel title="确认闸门" subtitle="确认后冻结脚本与幂等键，并以该脚本授权出片（将产生视频费用）。">
                   <UiStack>
+                    <div className="ui-field-hint">{CAPABILITY_NOTICE}</div>
                     <UiCheckRow checked={feeAck} onChange={setFeeAck}>
                       我已知晓上述预计消耗与合规标注，确认按此脚本开始出片（将产生费用）
                     </UiCheckRow>

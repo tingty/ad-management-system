@@ -223,8 +223,11 @@ class TestEndpointAndFeeSafety(unittest.TestCase):
         self.assertIn("imitate_render.build_render_snapshot", block)
         self.assertIn('"blocked": "model_not_ready"', block)
         self.assertIn('"blocked": "render_blocked"', block)
-        self.assertIn('job.stage = "submitting"', block)
-        self.assertIn("job.next_poll_at = ct_now()", block)
+        # V4.175/R18：状态推进改由条件 UPDATE 原子占用，不再先查后写。
+        self.assertIn("claim_render_submission", block)
+        self.assertIn("now=ct_now()", block)
+        bridge = _read("backend/imitate_render.py")
+        self.assertIn('"stage": "submitting"', bridge)
 
     def test_bridge_module_no_llm_no_submit(self):
         src = _read("backend/imitate_render.py")

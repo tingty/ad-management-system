@@ -19,6 +19,7 @@ import math
 import os
 import re
 import uuid
+from datetime import datetime
 
 from sqlalchemy.orm import Session
 
@@ -265,41 +266,97 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
 _WORKFLOW_STEPS = ("原视频分析", "结果输出", "新视频脚本", "新视频创作", "创作完成")
 
 
-def _workflow_step(stage: str, res: dict) -> tuple[int, str]:
-    """返回 (当前阶段 1-5, 阶段名)。脚本是否就绪看 result_json 事实，不靠猜测。"""
-    has_analysis = bool(res.get("analysis_script_id"))
-    has_creation = bool(res.get("creation_script_id"))
-    if stage in ("completed",) or (res.get("assets") and stage == "completed"):
+def _public_status(status: str) -> str:
+    """V4.175/R16：统一失败/停止态枚举，前端只认 cancelled，不再出现 canceled 原文。"""
+    return "cancelled" if str(status or "") == "canceled" else str(status or "")
+
+
+def _phase_of(stage: str, status: str) -> str:
+    """面向用户的阶段事实；失败也停在发生阶段，不倒退也不伪装为生成中。"""
+    st = str(stage or "")
+    if st == "completed":
+        return "completed"
+    if st in ("submitting", "provider_pending", "downloading", "validating", "planning"):
+        return "render"
+    if st.startswith("creation") or st == "awaiting_confirm":
+        return "creation"
+    if st.startswith("analysis"):
+        return "analysis"
+    return "source"
+
+
+def _workflow_step(stage: str, res: dict, status: str = "") -> tuple[int, str]:
+    """返回 (当前阶段 1-5, 阶段名)。失败/取消停在发生阶段；成功末步才显示完成。"""
+    # 保持 V4.157 既有口径：分析尚未出结果（含 analysis_pending）仍算第 1 步。
+    if str(stage or "") in ("source_acquiring", "analysis_pending"):
+        return 1, _WORKFLOW_STEPS[0]
+    phase = _phase_of(stage, status)
+    if phase == "completed":
         return 5, _WORKFLOW_STEPS[4]
-    if stage in ("submitting", "provider_pending", "downloading", "validating"):
+    if phase == "render":
         return 4, _WORKFLOW_STEPS[3]
-    if stage in ("creation_confirmed", "awaiting_confirm", "creation_pending", "creation_unavailable"):
-        if has_creation or stage in ("awaiting_confirm", "creation_confirmed", "creation_unavailable"):
-            return 3, _WORKFLOW_STEPS[2]
+    if phase == "creation":
         return 3, _WORKFLOW_STEPS[2]
-    if stage in ("analysis_ready", "analysis_unavailable"):
-        if has_analysis or stage == "analysis_ready":
-            return 2, _WORKFLOW_STEPS[1]
+    if phase == "analysis":
         return 2, _WORKFLOW_STEPS[1]
-    # source_acquiring / analysis_pending 及未知阶段都归到原视频分析
     return 1, _WORKFLOW_STEPS[0]
+
+
+_ACTIVE_PHASE_STAGES = {
+    "source_acquiring", "analysis_pending", "creation_pending",
+    "submitting", "provider_pending", "downloading", "validating",
+}
+
+
+def _can_poll(stage: str, status: str, cancel_requested: bool = False) -> bool:
+    """V4.175/R16：只有真正能推进的任务才轮询，停态保留界面内容不再每 4 秒清空。"""
+    if cancel_requested or _public_status(status) in (
+            "succeeded", "failed", "cancelled", "needs_attention"):
+        return False
+    return str(stage or "") in _ACTIVE_PHASE_STAGES
 
 
 def _task_view(j: GenerationJob) -> dict:
     req = j.request_json or {}
     res = j.result_json or {}
-    step, step_label = _workflow_step(j.stage or "", res)
+    public_status = _public_status(j.status or "")
+    step, step_label = _workflow_step(j.stage or "", res, public_status)
     assets = [a for a in (res.get("assets") or []) if isinstance(a, dict)]
     final_url = ""
     for a in assets:
         if a.get("url"):
             final_url = str(a["url"])
             break
+    now = datetime.utcnow()
+    created = j.created_at
+    submitted = getattr(j, "provider_submitted_at", None)
+    total_elapsed = int((now - created).total_seconds()) if created else 0
+    render_wait = int((now - submitted).total_seconds()) if submitted else None
     return {
         "job_id": j.job_id,
         "name": req.get("name") or req.get("source_name") or "",
-        "status": j.status or "",
+        "status": public_status,
         "stage": j.stage or "",
+        # V4.175/R16：阶段、状态、原因、可执行动作与可否下载统一由服务端下发。
+        "phase": _phase_of(j.stage or "", public_status),
+        "reason": j.error_message or str(res.get("note") or "")[:600],
+        "retry_action": j.error_action or "",
+        "can_download": bool(final_url or assets),
+        "can_poll": _can_poll(j.stage or "", j.status or "", bool(getattr(j, "cancel_requested", False))),
+        "deliverable_grade": str(res.get("deliverable_grade") or ""),
+        "evidence_gate": str(res.get("evidence_gate") or ""),
+        "provider_submitted_at": submitted.isoformat() if submitted else "",
+        "render_wait_sec": render_wait,
+        "total_elapsed_sec": total_elapsed,
+        # 任务内只展示建单时冻结的资料来源，不混入顶部尚未提交的新任务表单。
+        "frozen_material": {
+            "source_name": str(req.get("source_name") or ""),
+            "source_url": str(req.get("source_url") or ""),
+            "product_brief_status": str((req.get("product_brief") or {}).get("status") or "needs_input"),
+            "analysis_script_id": str(res.get("analysis_script_id") or ""),
+            "creation_script_id": str(res.get("creation_script_id") or ""),
+            "target_duration_sec": int(req.get("target_duration_sec") or 0),
+        },
         "source": req.get("source") or req.get("source_url") or "",
         "source_url": req.get("source_url") or "",
         "source_file": req.get("file") or "",

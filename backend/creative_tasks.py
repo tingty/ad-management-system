@@ -294,6 +294,13 @@ def job_to_task(job: GenerationJob) -> dict:
         "requested_duration": result.get("requested_duration") or 0,
         "measured_duration": result.get("measured_duration") or result.get("duration_sec") or 0,
         "delivery_status": result.get("delivery_status") or ("compliant" if task_status == "succeeded" else ""),
+        # V4.175/R19：文件生成成功 ≠ 广告可投放，统一交付等级随任务事实下发。
+        "deliverable_grade": result.get("deliverable_grade") or (
+            "ok" if task_status == "succeeded" else ""),
+        "evidence_gate": result.get("evidence_gate") or "",
+        # V4.175/R17：渲染等待起点与总耗时分开，不用创建时间冒充供应商受理时间。
+        "provider_submitted_at": (job.provider_submitted_at.isoformat()
+                                  if getattr(job, "provider_submitted_at", None) else ""),
         "duration_tolerance_sec": result.get("duration_tolerance_sec") or 0,
         "spec_check": result.get("spec_check") or {},
         "spec_ref": result.get("spec_ref") or {},
@@ -717,6 +724,13 @@ async def _drive(db: Session, job: GenerationJob) -> None:
         job.evidence_json = sub.get("evidence") or evidence
         job.provider_request_id = (sub.get("request_id") or "")[:200]
         job.attempts = int(job.attempts or 0)
+        # V4.175/R17：供应商已受理的第一时刻立即落库；渲染等待只从这里起算。
+        # repoll_at 只是「继续查询」的独立窗口，不覆盖首次受理时刻。
+        _submitted_at = _now()
+        job.provider_submitted_at = _submitted_at
+        _req_snap = dict(job.request_json or {})
+        _req_snap["repoll_at"] = _submitted_at.isoformat()
+        job.request_json = _req_snap
         if sub["mode"] == "sync":
             # V4.165/F07：合并写，保留分析/创作脚本 ID 与确认幂等键的溯源。
             job.result_json = {**(job.result_json or {}), "media": sub.get("media") or {}}
@@ -754,7 +768,11 @@ async def _drive(db: Session, job: GenerationJob) -> None:
             _repoll_t0 = datetime.fromisoformat(_rp) if _rp else None
         except Exception:
             _repoll_t0 = None
-        waited = (_now() - (_n(_repoll_t0) or _n(job.created_at) or _now())).total_seconds()
+        # V4.175/R17：优先「供应商受理时刻」；旧任务无可信时刻时用本次观察起点，
+        # 绝不把任务创建时间（包含分析/脚本编辑/用户停留）当渲染等待时间。
+        _wait_t0 = (_n(job.provider_submitted_at) if hasattr(job, "provider_submitted_at") else None) \
+            or _n(_repoll_t0) or _now()
+        waited = (_now() - _wait_t0).total_seconds()
         if waited > deadline_sec:
             _fail(db, job, VideoPipelineError(
                 "POLL_TIMEOUT",
@@ -816,15 +834,24 @@ async def _drive(db: Session, job: GenerationJob) -> None:
         # 视觉工具不可用只标 unavailable，不冒充"已复核通过"，也不误伤成片。
         vision = await _vision_audit_of(db, snap, saved)
         vision_fail = vision.get("status") == "violation"
-        asset = _archive(db, job, saved, snap, {**verdict, "vision_fail": vision_fail})
+        # V4.175/R19：证据不足/复核不可用不再被当成「已检查通过」。
+        # 技术生成成功可以保留成片，但交付等级降为 draft，不计入可投放成品。
+        _snap_meta = snap.get("meta") or {}
+        evidence_status = (str(_snap_meta.get("evidence_gate") or "")
+                           if str(job.kind or "") == "imitate_video" else "")
+        grade = deliverable_grade(verdict, spec_check, vision,
+                                  evidence_status=evidence_status)
+        archive_verdict = {**verdict, "vision_fail": vision_fail, "spec_check": spec_check,
+                           "vision": vision, "evidence_status": evidence_status,
+                           "deliverable_grade": grade}
+        asset = _archive(db, job, saved, snap, archive_verdict)
         job.asset_ids = [asset.asset_id]
         # V4.83 / C04+C05：终态与资产、校验结论在同一事务里写入。
         # 时长合格 → succeeded + completed；不合格 → needs_attention + DURATION_MISMATCH，
         # 原片与下载入口保留（不篡改媒体、不慢放冒充），但绝不标成功、不计入合格成功数。
         job.stage = "completed"
         job.finished_at = _now()
-        job.status = ("succeeded" if (verdict["ok"] and not spec_hard_fail and not vision_fail)
-                      else "needs_attention")
+        job.status = ("succeeded" if grade in ("ok", "draft") else "needs_attention")
         if job.status == "succeeded":
             job.error_code = job.error_stage = job.error_message = job.error_action = ""
         elif vision_fail:
@@ -852,6 +879,10 @@ async def _drive(db: Session, job: GenerationJob) -> None:
         job.result_json = {
             **(job.result_json or {}),
             "render_status": ("done" if job.status == "succeeded" else "needs_attention"),
+            "deliverable_grade": grade,
+            "evidence_gate": evidence_status,
+            "provider_submitted_at": (job.provider_submitted_at.isoformat()
+                                      if getattr(job, "provider_submitted_at", None) else ""),
             "media": media,
             "assets": [{"asset_id": asset.asset_id, "url": f"/files/{asset.file}",
                         "caption": snap.get("product") or "", "kind": "video",
@@ -942,6 +973,26 @@ def _duration_verdict(snap: dict, saved: dict) -> dict:
                     f"（容差 ±{DURATION_TOLERANCE_SEC:g}s）。原片保留可下载，但不计入合格成片。"}
 
 
+def deliverable_grade(verdict: Optional[dict], spec_check: Optional[dict] = None,
+                      vision: Optional[dict] = None, *, evidence_status: str = "") -> str:
+    """V4.175/R19：把时长、媒体规则、内容复核与证据状态汇总成单一交付等级。
+
+    - ok            ：硬规则与复核均通过，可作为可投放成品；
+    - draft         ：成片已生成，但复核不可用 / 产品证据不足，只作草稿核对，不能冒充合格；
+    - noncompliant  ：时长、官方规格或画面文字硬失败，保留原片供核对，不计入合格成功。
+    """
+    v = verdict or {}
+    sc = spec_check or {}
+    vi = vision or {}
+    if (not v.get("ok", True) or sc.get("status") == "hard_fail"
+            or vi.get("status") == "violation"):
+        return "noncompliant"
+    if vi.get("status") == "unavailable" or str(evidence_status or "") in (
+            "needs_input", "unavailable", "unverified", "needs_review"):
+        return "draft"
+    return "ok"
+
+
 def _archive(db: Session, job: GenerationJob, saved: dict, snap: dict,
              verdict: Optional[dict] = None) -> CreativeAsset:
     file = os.path.basename(saved.get("file_path") or "")
@@ -949,7 +1000,8 @@ def _archive(db: Session, job: GenerationJob, saved: dict, snap: dict,
     # V4.83：不合格原片仍归档（可预览下载、可追溯），但状态明确标 noncompliant，
     # 交付包与合格计数据此区分，不静默混入可投放成品。
     # V4.94：画面文字复核违规的片子同样不冒充合格成品（原片仍可下载核对）。
-    asset_status = "ok" if (v.get("ok", True) and not v.get("vision_fail")) else "noncompliant"
+    asset_status = v.get("deliverable_grade") or deliverable_grade(
+        v, v.get("spec_check"), v.get("vision"))
     # V4.165/F07：成片资产同样保留任务 → 脚本 → 确认 → 渲染的溯源链。
     res = job.result_json or {}
     asset = CreativeAsset(
@@ -966,7 +1018,9 @@ def _archive(db: Session, job: GenerationJob, saved: dict, snap: dict,
                    "creation_script_id": res.get("creation_script_id") or "",
                    "idempotency_key": res.get("idempotency_key") or "",
                    "creation_idempotency_key": res.get("creation_idempotency_key") or "",
-                   "render_status": res.get("render_status") or ""},
+                   "render_status": res.get("render_status") or "",
+                   "deliverable_grade": asset_status,
+                   "evidence_gate": str(v.get("evidence_status") or "")},
         created_at=_now(),
     )
     db.add(asset)

@@ -659,6 +659,18 @@ def _migrate_v4134_1(conn) -> str:
     return "运行记录来源标记已就绪：run_mode（历史记录回填为 manual）"
 
 
+def _migrate_v4175_1(conn) -> str:
+    """V4.175.1：generation_jobs.provider_submitted_at（供应商受理时刻）。
+
+    V4.175/R17：旧任务没有可信的受理时间戳，绝不用 created_at 冒充渲染起点；
+    保留 NULL，界面如实显示「历史任务无受理时刻」，只有新任务在提交受理时落库。
+    """
+    cols = {c["name"] for c in inspect(conn).get_columns("generation_jobs")}
+    if "provider_submitted_at" not in cols:
+        raise RuntimeError("generation_jobs 缺少 provider_submitted_at 列")
+    return "渲染等待起点列已就绪：provider_submitted_at（旧任务不回填创建时间）"
+
+
 MIGRATIONS = [
     ("V4.127.1", "advertiser_unified_schema", _migrate_v4127_1),
     ("V4.128.1", "advertiser_test_detail", _migrate_v4128_1),
@@ -673,6 +685,7 @@ MIGRATIONS = [
     ("V4.150.1", "advertiser_rakuten_field_map", _migrate_v4150_1),
     ("V4.156.1", "advertiser_report_trace_columns", _migrate_v4156_1),
     ("V4.162.1", "advertiser_precise_event_time", _migrate_v4162_1),
+    ("V4.175.1", "provider_submitted_at", _migrate_v4175_1),
 ]
 
 

@@ -5159,32 +5159,34 @@ async def api_imitate_render(job_id: str, body: dict,
     idem = str(snap.get("idempotency_key") or "")
     req = dict(job.request_json or {})
     key = f"u{int(job.owner_id or 0)}:v:{idem}" if idem else ""
-    if key:
-        old = db.query(GenerationJob).filter_by(idempotency_key=key).first()
-        if old and old.job_id != job.job_id:
-            # 同幂等键已出过片：直接返回原任务，不重复提交
-            return {"status": "ok", "idempotent": True, "job_id": old.job_id, "stage": old.stage}
-        job.idempotency_key = key
+    if not key:
+        raise HTTPException(422, detail={
+            "message": "创作脚本缺少确认幂等键，不能提交出片", "blocked": "missing_confirmation_key"})
+    old = db.query(GenerationJob).filter_by(idempotency_key=key).first()
+    if old and old.job_id != job.job_id:
+        # 同幂等键已出过片：直接返回原任务，不重复提交
+        return {"status": "ok", "idempotent": True, "job_id": old.job_id, "stage": old.stage}
     req["prompt"] = snap["prompt"]
     req["meta"] = snap["meta"]
     req["filename"] = f"imv_{int(job.owner_id or 0)}_{job_id}_{uuid.uuid4().hex[:8]}.mp4"
     req["duration"] = snap["duration"]
     req["aspect"] = snap["aspect"]
     req["platform"] = snap["platform"]
-    job.request_json = req
     res = dict(job.result_json or {})
     res["render_status"] = "submitting"
-    job.result_json = res
-    job.provider_config_id = cfg.id
-    job.provider_model = getattr(cfg, "model", None)
-    # 确认后才置 next_poll_at → worker 才领取 → 才会进入 submitting 计费分支
+    res["render_claimed_at"] = datetime.utcnow().isoformat() + "Z"
+    # V4.175/R18：条件 UPDATE 原子占用本次确认版本，杜绝并发双提交。
     from creative_tasks import _now as ct_now
-    job.stage = "submitting"
-    job.status = "queued"
-    job.next_poll_at = ct_now()
-    job.error_code = job.error_stage = job.error_message = job.error_action = None
-    job.updated_at = ct_now()
-    db.commit()
+    claimed = imitate_render.claim_render_submission(
+        db, job, idem_key=key, request_json=req, result_json=res,
+        provider_config_id=cfg.id, provider_model=getattr(cfg, "model", None), now=ct_now())
+    if not claimed:
+        db.refresh(job)
+        if getattr(job, "stage", "") != "creation_confirmed":
+            return {"status": "ok", "idempotent": True, "job_id": job_id, "stage": job.stage}
+        raise HTTPException(409, detail={
+            "message": "出片提交状态已被更新，请刷新后核对，不要重复提交",
+            "blocked": "render_claim_conflict"})
     _audit(db, user, "imitate_render_submit", job_id,
            {"script_id": snap.get("script_id"), "idempotency_key": idem,
             "provider_config_id": cfg.id})
