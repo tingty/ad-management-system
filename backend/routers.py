@@ -4837,6 +4837,27 @@ async def api_imitate_job_source(job_id: str,
     return FileResponse(path, media_type="video/mp4", filename=fname)
 
 
+@router.get("/imitate-video/jobs/{job_id}/download")
+async def api_imitate_job_download(job_id: str,
+                                   db: Session = Depends(get_db),
+                                   user: User = Depends(require_roles(*CAN_EDIT))):
+    """V4.166/F10：成片鉴权下载，只从当前 owner 的任务归档资产取真实成片。"""
+    job = imitate_video.get_task(db, user, job_id)
+    if not job:
+        raise HTTPException(404, "任务不存在或无权访问")
+    assets = (job.result_json or {}).get("assets") or []
+    if not assets:
+        raise HTTPException(404, "该任务尚无成片资产")
+    # 归档 url 形如 /files/<文件名>，这里只取 basename 并限定在 UPLOAD_DIR 内。
+    fname = os.path.basename(str(assets[0].get("url") or "").split("?")[0])
+    if not fname:
+        raise HTTPException(404, "成片文件名非法")
+    path = os.path.join(UPLOAD_DIR, fname)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "成片文件不存在或已被清理")
+    return FileResponse(path, media_type="video/mp4", filename=fname)
+
+
 # ============================================================
 # V4.147 · 模仿创作视频：分析脚本 A1–A10（真实视觉模型）
 # ============================================================

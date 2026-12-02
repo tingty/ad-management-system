@@ -22,7 +22,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   api, imitateVideoApi, ImitateTask, ImitateSource,
-  ImitateAnalysisScript, ImitateCreationScript, ImitateVideoSpec, extractVideoUrl,
+  ImitateAnalysisScript, ImitateCreationScript, ImitateVideoSpec, extractVideoUrl, downloadFile,
 } from '../api'
 import {
   UiActionRow, UiButton, UiCard, UiCheckRow, UiFormRow, UiInput,
@@ -122,6 +122,9 @@ function WorkflowSteps({ step, status }: { step: number; status: string }) {
 
 export default function ImitateVideo() {
   const [items, setItems] = useState<ImitateTask[]>([])
+  // V4.166/F09：按 job_id 记住任务选择，轮询刷新不跳到最新任务。
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(
+    () => (typeof localStorage !== 'undefined' ? localStorage.getItem('imv_selected_job') : null))
   const [loading, setLoading] = useState(false)
   const [msg, setMsg] = useState<Msg | null>(null)
 
@@ -236,7 +239,7 @@ export default function ImitateVideo() {
       const parsed = JSON.parse(scriptDraft)
       setScript(s => s ? { ...s, script_json: parsed } : s)
       setScriptEditing(false)
-      setMsg({ kind: 'ok', text: '脚本草稿已在本页更新；创作脚本使用服务端持久化编辑。' })
+      setMsg({ kind: 'ok', text: '分析草稿仅在本页供核对，不作为出片依据；请在创作脚本区编辑并保存真实版本。' })
     } catch {
       setMsg({ kind: 'err', text: 'JSON 格式不正确，请检查后重试' })
     }
@@ -424,7 +427,7 @@ export default function ImitateVideo() {
         const rr: any = await imitateVideoApi.render(t.job_id)
         setMsg({ kind: 'ok', text: rr.idempotent
           ? `命中幂等，沿用原出片任务 ${rr.job_id}。`
-          : `已确认并授权出片（幂等键 ${r.idempotency_key || '—'}），后台开始逐镜生成，无需人工操作。` })
+          : `已确认并授权出片（幂等键 ${r.idempotency_key || '—'}），后台开始整片生成，无需人工操作。` })
       } catch (e: any) {
         setMsg({ kind: 'err', text: renderErrorText(e, true) })
       }
@@ -555,6 +558,17 @@ export default function ImitateVideo() {
     setUrl(cleaned || raw)
   }
 
+  // V4.166/F09：始终只渲染一条流程；选中任务失效（被清理）时回落到最新任务。
+  const visibleTask = items.find(t => t.job_id === selectedJobId) || items[0] || null
+  const selectTask = (jobId: string) => {
+    setSelectedJobId(jobId || null)
+    if (typeof localStorage === 'undefined') return
+    if (jobId) localStorage.setItem('imv_selected_job', jobId)
+    else localStorage.removeItem('imv_selected_job')
+    setCreationTask(null); setCreation(null)
+    setScriptTask(null); setScript(null)
+  }
+
   return (
     <div className="ui-page">
       {msg && <div className={`ui-message ${msg.kind === 'err' ? 'err' : 'ok'}`}>{msg.text}</div>}
@@ -652,12 +666,21 @@ export default function ImitateVideo() {
         {!loading && items.length === 0 && <div className="ui-empty">暂无任务，请先在上方提交参考视频。</div>}
         {!loading && items.length > 0 && (
           <div className="ui-task-list">
-            {/* V4.158：任务列表只展示最新一条任务的唯一流程子模块，不再逐条渲染重复进度条。
-                list_tasks 已按 created_at.desc() 排序，items[0] 即最新任务。 */}
-            {items.slice(0, 1).map(t => (
+            {/* V4.166/F09：单流程区 + 轻量任务选择器；仍只渲染一条五阶段流程。 */}
+            {visibleTask ? [visibleTask].map(t => (
               <div className="ui-task-card" key={t.job_id}>
                 <div className="ui-task-title">{t.name || t.job_id}</div>
                 <div className="ui-task-id">任务号：{t.job_id}</div>
+                {/* V4.166/F09：轻量任务选择器，仍只有一个流程区 */}
+                <UiFormRow label="查看任务" htmlFor="iv-task-select">
+                  <UiSelect id="iv-task-select" value={visibleTask?.job_id || ''}
+                    onChange={e => selectTask(e.target.value)}>
+                    <option value="">最新任务</option>
+                    {items.map(x => (
+                      <option key={x.job_id} value={x.job_id}>{x.name || x.job_id}</option>
+                    ))}
+                  </UiSelect>
+                </UiFormRow>
                 <div className="ui-badge-row">
                   <span className="ui-badge on">{STATUS_LABEL[t.status] || t.status}</span>
                   <span className="ui-badge">来源：{sourceLabel(t.source)}</span>
@@ -709,6 +732,10 @@ export default function ImitateVideo() {
                       ) : (
                         <div className="ui-empty">创作脚本尚未生成</div>
                       )}
+                      {/* V4.166/F08：阶段③直达既有持久化编辑器，保存后确认与出片同用新版 */}
+                      {t.creation_script_json && (
+                        <UiButton block onClick={() => void openCreation(t)}>编辑并保存脚本</UiButton>
+                      )}
                     </div>
                   </details>
 
@@ -717,8 +744,8 @@ export default function ImitateVideo() {
                     <summary>④ 新视频创作 · {(t.workflow_step || 1) >= 4 ? (t.stage === 'completed' ? '已完成' : '生成中') : '等待中'}</summary>
                     <div className="ui-workflow-panel">
                       {(t.workflow_step || 1) >= 4 || t.stage === 'completed'
-                        ? <div className="ui-badge on">{t.stage ? (STAGE_LABEL[t.stage] || t.stage) : '生成中'} · 系统自动逐镜生成，无需人工操作</div>
-                        : <div className="ui-empty">确认并授权出片后，系统将自动开始逐镜生成</div>}
+                        ? <div className="ui-badge on">{t.stage ? (STAGE_LABEL[t.stage] || t.stage) : '生成中'} · 系统自动整片生成，无需人工操作</div>
+                        : <div className="ui-empty">确认并授权出片后，系统将自动开始整片生成</div>}
                     </div>
                   </details>
 
@@ -729,6 +756,11 @@ export default function ImitateVideo() {
                       {t.final_video_url ? (
                         <UiStack gap="tight">
                           <video className="ui-video" src={api.fileUrl(t.final_video_url)} controls playsInline />
+                          {/* V4.166/F10：鉴权下载入口，沿用当前流程任务与 owner 校验 */}
+                          <UiButton block onClick={() => void downloadFile(
+                            `/api/imitate-video/jobs/${encodeURIComponent(t.job_id)}/download`)}>
+                            下载成片
+                          </UiButton>
                           <div className="ui-kv">
                             <MetaRow label="比例" value={t.final_video_spec?.aspect || '—'} />
                             <MetaRow label="时长" value={t.final_video_spec?.duration_sec ? `${Number(t.final_video_spec.duration_sec).toFixed(1)} 秒` : '—'} />
@@ -748,7 +780,7 @@ export default function ImitateVideo() {
                       <UiCheckRow checked={feeAck} onChange={setFeeAck}>
                         我已知晓成本预估与合规标注，确认并按此脚本开始出片（将产生费用）
                       </UiCheckRow>
-                      <UiButton variant="primary" block disabled={!feeAck || !!confirmingId}
+                      <UiButton variant="primary" block disabled={!feeAck || !!confirmingId || creationEditing}
                         onClick={() => void confirmAndRender(t)}>
                         {confirmingId === t.job_id ? '确认中…' : '确认生成'}
                       </UiButton>
@@ -778,7 +810,7 @@ export default function ImitateVideo() {
                   )}
                 </UiStack>
               </div>
-            ))}
+            )) : null}
           </div>
         )}
       </UiCard>
@@ -929,7 +961,7 @@ export default function ImitateVideo() {
                     <UiCheckRow checked={feeAck} onChange={setFeeAck}>
                       我已知晓上述预计消耗与合规标注，确认按此脚本开始出片（将产生费用）
                     </UiCheckRow>
-                    <UiButton variant="primary" block disabled={!feeAck || !!confirmingId}
+                    <UiButton variant="primary" block disabled={!feeAck || !!confirmingId || creationEditing}
                       onClick={() => void confirmAndRender(creationTask)}>
                       {confirmingId ? '确认中…' : '确认生成'}
                     </UiButton>

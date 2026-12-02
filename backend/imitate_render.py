@@ -28,7 +28,7 @@ from media_spec_library import video_target as spec_video_target
 import imitate_creation_script as ics
 
 # 桥接前的合规闸门：创作脚本 C7 的 blocking_issues 必须为空（确认时已校验，这里二次确认）
-BRIDGE_VERSION = "imitate-render/1.0"
+BRIDGE_VERSION = "imitate-render/1.1"
 
 
 def build_render_snapshot(db: Session, job) -> dict:
@@ -56,6 +56,7 @@ def build_render_snapshot(db: Session, job) -> dict:
     c1 = script.get("C1") or {}
     c2 = script.get("C2") or {}
     c3 = script.get("C3") or {}
+    c4 = script.get("C4") or {}   # V4.166/F11：风格方案必须进入提示词
     c5 = script.get("C5") or {}
     c6 = script.get("C6") or {}
     c7 = script.get("C7") or {}
@@ -74,12 +75,44 @@ def build_render_snapshot(db: Session, job) -> dict:
     platform = str(c1.get("platform") or req.get("target_platform") or "")
     aspect = str(c1.get("target_aspect") or req.get("target_aspect_ratio") or "9:16")
     ad_product = str(c1.get("ad_product") or req.get("target_ad_product") or "")
-    duration_raw = c1.get("duration_max") or req.get("target_duration") or 15
+    # V4.166/F11：目标制作时长只认建单冻结的 target_duration_sec；duration_max 是
+    # 平台内部建议上限，不能冒充目标，否则 3 秒脚本会被无依据填成 30 秒。
+    duration_raw = (req.get("target_duration_sec") or c1.get("target_duration_sec")
+                    or req.get("target_duration") or 0)
     try:
         duration = int(duration_raw)
     except (TypeError, ValueError):
-        duration = 15
+        duration = 0
+    if duration <= 0:
+        return {"status": "blocked", "reason": "脚本未冻结目标制作时长，不能让模型自行填充"}
     shots = list(c3.get("shots") or [])
+    # 逐镜时间轴：有明确 tc_start/tc_end 时校验重叠与空隙；无论哪种形态都校验总时长。
+    has_explicit_tc = bool(shots) and all(
+        s.get("tc_start") not in (None, "") and s.get("tc_end") not in (None, "")
+        for s in shots if s.get("keep") is not False)
+    timeline: list[dict] = []
+    for i, s in enumerate(shots, start=1):
+        if s.get("keep") is False:
+            continue
+        try:
+            start = float(s.get("tc_start") if s.get("tc_start") not in (None, "") else i - 1)
+            end = float(s.get("tc_end") if s.get("tc_end") not in (None, "")
+                        else start + float(s.get("duration") or 0))
+            dur = float(s.get("duration") or (end - start))
+        except (TypeError, ValueError):
+            return {"status": "blocked", "reason": f"第 {i} 镜时间轴不可解析，请修改脚本后重新确认"}
+        if dur <= 0 or end <= start:
+            return {"status": "blocked", "reason": f"第 {i} 镜时长为空或时间轴倒挂，请修改脚本后重新确认"}
+        if has_explicit_tc and timeline and start < timeline[-1]["end"]:
+            return {"status": "blocked", "reason": f"第 {i} 镜与上一镜时间轴重叠，请修改脚本后重新确认"}
+        if has_explicit_tc and timeline and start > timeline[-1]["end"] + 0.01:
+            return {"status": "blocked", "reason": f"第 {i} 镜与上一镜之间存在空隙，请修改脚本后重新确认"}
+        timeline.append({"index": i, "start": start, "end": end, "duration": dur})
+    if timeline:
+        total = round(sum(x["duration"] for x in timeline), 3)
+        if abs(total - duration) > 0.5:
+            return {"status": "blocked",
+                    "reason": f"逐镜合计 {total:g}s 与目标 {duration}s 不一致，请修改脚本后重新确认"}
 
     # ---- 构造 plan（与 VIDEO_JSON v2 同构：t/visual/camera/motion/vo）----
     plan = {
@@ -134,6 +167,17 @@ def build_render_snapshot(db: Session, job) -> dict:
         parts.append("开场钩子意图（用动作/反差表达，不作为上屏文字）：" + str(plan["hook"]))
     if plan.get("cta"):
         parts.append("收口动作意图（仅作为动作/叠加位，不绘制文字）：" + str(plan["cta"]))
+    # V4.166/F11：语言与 C4 风格必须进入真实提示词，不能只存字段。
+    language = str(req.get("language") or c1.get("language") or "").strip()
+    if language:
+        parts.append(f"语言要求：{language}（口播仅作文稿，未接配音不宣称有声成片）")
+    style_bits: list[str] = []
+    for key in ("visual_style", "style", "color_palette", "color", "lighting", "tone", "mood"):
+        val = c4.get(key)
+        if val:
+            style_bits.append(f"{key}={val}")
+    if style_bits:
+        parts.append("风格约束：" + "；".join(style_bits))
     seg = []
     for s in plan["shots"]:
         line = "[%s] %s" % (s.get("t") or "", s.get("visual") or "")
@@ -169,6 +213,13 @@ def build_render_snapshot(db: Session, job) -> dict:
         "imitate_script_id": rid,
         "imitate_idempotency_key": str(meta_json.get("idempotency_key") or ""),
         "imitate_bridge_version": BRIDGE_VERSION,
+        # V4.166/F11/F12：语言、时长、时间轴与风格随出片冻结；能力边界如实标注。
+        "language": language,
+        "target_duration_sec": duration,
+        "shot_timeline": timeline,
+        "style_constraints": style_bits,
+        "capability_notes": ("整片 prompt 提交；未实现逐镜拼接 / 负向提示 / 首帧图生视频 / 配音，"
+                             "不作为已生效能力宣传"),
     }
     return {
         "status": "ok", "prompt": prompt, "meta": meta, "plan": plan,

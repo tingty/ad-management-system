@@ -35,8 +35,10 @@ class TestSingleFlowV4158(unittest.TestCase):
     def test_01_only_latest_task_rendered(self):
         # 任务列表区不再逐条 map 渲染整卡（V4.157 的重复流程根因）
         self.assertNotIn("{items.map(t => (", self.page)
-        self.assertIn("items.slice(0, 1).map(t => (", self.page)
-        self.assertIn("list_tasks 已按 created_at.desc() 排序，items[0] 即最新任务", self.page)
+        # V4.166/F09：仍是单流程区，但按 job_id 选择任务，不再固定只看最新一条。
+        self.assertIn("visibleTask ? [visibleTask].map(t => (", self.page)
+        self.assertIn("items.find(t => t.job_id === selectedJobId) || items[0] || null", self.page)
+        self.assertIn("V4.166/F09：单流程区 + 轻量任务选择器", self.page)
 
     def test_02_single_workflow_still_present(self):
         # 唯一流程子模块仍完整：五阶段进度条 + 五段折叠面板

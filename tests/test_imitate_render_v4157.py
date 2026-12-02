@@ -126,7 +126,9 @@ class TestRenderBridge(unittest.TestCase):
         return SimpleNamespace(
             job_id="imv_1", owner_id=1,
             result_json=res,
-            request_json={"target_platform": "Meta", "target_aspect_ratio": "9:16"},
+            # V4.166/F11：出片必须读取建单冻结的目标制作时长，不再用 duration_max 兜底。
+            request_json={"target_platform": "Meta", "target_aspect_ratio": "9:16",
+                          "target_duration_sec": 3},
         )
 
     def test_unconfirmed_script_blocked(self):
@@ -167,7 +169,8 @@ class TestRenderBridge(unittest.TestCase):
                    "duration_max": 15},
             "C2": {"hook": "开场钩子", "cta": "立即下载"},
             "C3": {"shots": [
-                {"index": 1, "tc_start": "00:00", "visual_prompt": "人物拿起手机",
+                {"index": 1, "tc_start": 0, "tc_end": 3, "duration": 3,
+                 "visual_prompt": "人物拿起手机",
                  "camera": "推镜", "transition": "硬切", "keep": True},
             ]},
             "C5": {"items": []}, "C6": {"voiceover_text": ""},
