@@ -5052,8 +5052,18 @@ async def api_imitate_update_creation_script(job_id: str, body: dict,
     if job.stage not in ("awaiting_confirm", "creation_confirmed"):
         raise HTTPException(409, f"当前阶段（{job.stage}）不可编辑创作脚本")
     body = body or {}
+    # V4.173/R10：乐观锁——前端带 expected_revision，冲突返回 409 要求刷新，防止后写旧版本。
+    try:
+        expected_rev = int(body["expected_revision"]) if body.get("expected_revision") is not None else None
+    except (TypeError, ValueError):
+        expected_rev = None
     out = ics.revise_creation_script(db, job, patch=body,
-                                     note=str(body.get("note") or ""))
+                                     note=str(body.get("note") or ""),
+                                     expected_revision=expected_rev)
+    if out.get("blocked") == "revision_conflict":
+        raise HTTPException(409, detail={
+            "message": out.get("reason") or "创作脚本已被更新，请刷新后重试",
+            "blocked": "revision_conflict", "current_revision": out.get("current_revision")})
     if out.get("status") != "ok":
         raise HTTPException(422, detail={"message": out.get("reason") or "脚本编辑失败",
                                          "blocked": "creation_edit_failed"})

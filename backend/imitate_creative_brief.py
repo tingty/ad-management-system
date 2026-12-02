@@ -432,6 +432,39 @@ def validate_timeline(script: Optional[dict], target_duration_sec: int = 0,
     return issues
 
 
+def creation_evidence_adapter(context: Optional[dict]) -> dict:
+    """V4.173/R12：把统一创作上下文适配为证据契约函数期望的 analysis 结构。
+
+    - 用户资料 / 原片可见观察 → facts（带来源，可作为中性事实用语）；
+    - 原片商业信息 / 推断 → needs_evidence / assumptions，绝不进 facts；
+    - 不输出固定产品名「模仿创作视频」充当真实产品身份。
+    """
+    c = context if isinstance(context, dict) else {}
+    facts: list[str] = []
+    for f in c.get("user_facts") or []:
+        if isinstance(f, dict) and f.get("value"):
+            facts.append(str(f["value"])[:160])
+    for o in c.get("observed_facts") or []:
+        if isinstance(o, dict) and o.get("value"):
+            facts.append(str(o["value"])[:160])
+    needs: list[str] = []
+    for cl in c.get("claims_needing_review") or []:
+        if isinstance(cl, dict) and cl.get("value"):
+            needs.append(str(cl["value"])[:160])
+    chain = [{"claim": f, "evidence_ids": ["context"], "kind": "creation_context"}
+             for f in facts[:8]]
+    return {
+        "product": "",  # 不臆造品牌身份；由 brief/词典层处理
+        "facts": facts[:10],
+        "assumptions": needs[:10],
+        "needs_evidence": needs[:10],
+        "evidence_chain": chain,
+        "evidence_gate": "ok" if facts else "needs_input",
+        "source_context": c.get("source") or "reference_video",
+        "warnings": list(c.get("warnings") or []),
+    }
+
+
 def validate_ready_to_render(script: Optional[dict], *, confirmed: bool = True,
                              target_duration_sec: int = 0,
                              check_duration: bool = True) -> list[str]:

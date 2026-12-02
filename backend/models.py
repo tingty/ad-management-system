@@ -633,7 +633,29 @@ class ImitateAnalysisScript(Base):
     file_hash = Column(String(64), nullable=True, index=True)
     status = Column(String(24), default="draft")       # draft / analyzed / linked
     script_json = Column(JSON, nullable=True)          # A1–A10 分析脚本
-    creation_json = Column(JSON, nullable=True)        # V4.148 创作脚本 C1–C8
+    creation_json = Column(JSON, nullable=True)        # V4.148 创作脚本 C1–C8（V4.174 起仅旧数据兼容，不再写入）
     meta_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class ImitateCreationScript(Base):
+    """V4.174/R09 · 模仿创作视频：任务专属创作脚本版本行。
+
+    分析行（ImitateAnalysisScript）一旦 analyzed 即不可变；创作脚本按 job_id 独占一行，
+    杜绝多个任务共用分析缓存时互相覆盖。读写同时约束 owner_id + job_id + source_analysis_script_id。
+    """
+    __tablename__ = "imitate_creation_script"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    script_id = Column(String(40), unique=True, index=True)     # 创作行自身 ID（对外仍作 creation_script_id）
+    owner_id = Column(Integer, nullable=True, index=True)
+    owner_name = Column(String(64), nullable=True)
+    job_id = Column(String(40), nullable=True, index=True)
+    source_analysis_script_id = Column(String(40), nullable=True, index=True)
+    revision = Column(Integer, default=1)
+    script_hash = Column(String(64), nullable=True)
+    confirm_state = Column(String(24), default="draft")         # draft / confirmed / needs_review
+    status = Column(String(24), default="ready")                # ready / unavailable
+    creation_json = Column(JSON, nullable=True)                 # {status, script_json, meta_json, generated_at}
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

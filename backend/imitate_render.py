@@ -43,7 +43,8 @@ def build_render_snapshot(db: Session, job) -> dict:
     rid = str(res.get("creation_script_id") or res.get("analysis_script_id") or "")
     if not rid:
         return {"status": "blocked", "reason": "任务未挂载创作脚本，无法出片"}
-    row = ics._analysis_row(db, job, rid)
+    # V4.174/R09：按 job_id 取任务专属创作行，杜绝共享分析行被别的任务改写后本任务出片串脚本。
+    row, _legacy_shared = ics._resolve_creation_source(db, job, rid)
     if not row or not row.creation_json:
         return {"status": "blocked", "reason": "创作脚本不存在或无权访问"}
     payload = row.creation_json
@@ -74,12 +75,23 @@ def build_render_snapshot(db: Session, job) -> dict:
             validate_migration(script, fidelity)):
         return {"status": "blocked", "reason": "创作脚本不满足已选模仿档位的结构规则，请修改脚本后重新确认"}
 
-    # ---- 分析脚本 A1–A10（证据契约 / 词典来源）----
+    # ---- 分析脚本 A1–A10（原片创作机制）----
     aid = str(res.get("analysis_script_id") or "")
     arow = ics._analysis_row(db, job, aid) if aid else None
     analysis = (arow.script_json if arow and arow.script_json else {})
-    # 模仿创作的分析来自原片解构，不一定有落地页证据；video_evidence_context 对无证据
-    # 的情况会返回「禁止量化承诺」硬约束，正是需要的保守口径，不臆造证据。
+    # V4.173/R12：证据契约不再直接吃 A1–A10 原片解构（A7 含原片商业信息，会被误认作
+    # 新片事实）。改由统一创作上下文生成产品证据适配层：用户资料/原片可见观察=事实，
+    # 原片商业信息与推断=待核，绝不臆造品牌/价格/效果，也不再用固定名代替真实上下文。
+    from imitate_creative_brief import creation_evidence_adapter
+    _ctx = meta_json.get("creation_context") if isinstance(meta_json, dict) else None
+    _ctx_has_facts = (isinstance(_ctx, dict) and any(
+        k in _ctx for k in ("user_facts", "observed_facts", "claims_needing_review")))
+    if not _ctx_has_facts:
+        # 兼容 V4.172 之前只存了计数摘要的旧脚本：从 req 的 product_brief + 原片 A7 现场重建。
+        from imitate_creative_brief import resolve_creation_context
+        _ctx = resolve_creation_context(req.get("product_brief"),
+                                        analysis if isinstance(analysis, dict) else None)
+    evidence_analysis = creation_evidence_adapter(_ctx)
 
     platform = str(c1.get("platform") or req.get("target_platform") or "")
     aspect = str(c1.get("target_aspect") or req.get("target_aspect_ratio") or "9:16")
@@ -152,9 +164,9 @@ def build_render_snapshot(db: Session, job) -> dict:
         return {"status": "blocked", "reason": "创作脚本没有可出片镜头"}
 
     # ---- 品牌词典 / 文字预检 / 证据契约 / 规格冻结 ----
-    lexicon = build_lexicon(analysis, plan, {})
-    plan, text_guard, _repaired = repair_video_text(plan, analysis, {}, lexicon)
-    claim_audit = audit_video_plan(plan, analysis)
+    lexicon = build_lexicon(evidence_analysis, plan, {})
+    plan, text_guard, _repaired = repair_video_text(plan, evidence_analysis, {}, lexicon)
+    claim_audit = audit_video_plan(plan, evidence_analysis)
     if claim_audit.get("status") == "needs_revision":
         bad = "；".join(str(v.get("reason") or v.get("field") or "")[:80]
                        for v in (claim_audit.get("violations") or [])[:3])
@@ -166,7 +178,7 @@ def build_render_snapshot(db: Session, job) -> dict:
 
     spec_ref = spec_video_target(platform, aspect, duration, ad_product=ad_product)
     prompt_contract = build_prompt_contract(
-        media_type="video", analysis=analysis, plan=plan,
+        media_type="video", analysis=evidence_analysis, plan=plan,
         placement={"platform": platform, "ad_product": ad_product,
                    "target_aspect": aspect, "duration": duration,
                    "verification": spec_ref.get("verification")},
@@ -174,7 +186,14 @@ def build_render_snapshot(db: Session, job) -> dict:
         approved_texts=list(text_guard.get("approved_texts") or []))
 
     parts: list[str] = []
-    parts.append("产品：模仿创作视频重构（原片结构演绎，非复制原片素材）")
+    # V4.173/R12：不再用固定名「模仿创作视频」充当产品身份，如实标注来源与证据状态。
+    _src = str(_ctx.get("source") or "reference_video")
+    _prod_desc = "、".join(str(f.get("value") or "")[:60] for f in (_ctx.get("user_facts") or [])[:2]
+                          if isinstance(f, dict) and f.get("value"))
+    if _prod_desc:
+        parts.append(f"产品事实来源：{_src}；已确认可见/用户事实：{_prod_desc}（原片仅提供创作机制，非复制原片素材）")
+    else:
+        parts.append(f"产品事实来源：{_src}（无确定产品身份，按纯结构演绎；不臆造品牌、型号或效果承诺）")
     parts.append(f"时长：{duration} 秒；比例：{aspect}")
     if plan.get("hook"):
         parts.append("开场钩子意图（用动作/反差表达，不作为上屏文字）：" + str(plan["hook"]))
@@ -184,11 +203,29 @@ def build_render_snapshot(db: Session, job) -> dict:
     language = str(req.get("language") or c1.get("language") or "").strip()
     if language:
         parts.append(f"语言要求：{language}（口播仅作文稿，未接配音不宣称有声成片）")
+    # V4.173/R11：C4 字段显式映射——归一化/模型协议用的是 primary/secondary/accent/tone/
+    # light_type/brand_color_correction/style_note，旧的 visual_style/color_palette/lighting 等键
+    # 在生产结构里不存在，导致风格修复只覆盖了部分字段。逐字段进提示词并做契约测试。
+    _C4_LABELS = {
+        "primary": "主色", "secondary": "辅色", "accent": "点缀色",
+        "tone": "色调", "light_type": "光线类型",
+        "brand_color_correction": "品牌色校正", "style_note": "风格说明",
+    }
+    # 旧脚本兼容：V4.166 之前曾把风格写在 visual_style/lighting 等键上；不能因为字段升级
+    # 就丢掉已确认旧脚本的风格约束。规范字段优先，同名字段只出现一次。
+    _C4_LEGACY_LABELS = {
+        "visual_style": "视觉风格", "style": "风格", "color_palette": "配色",
+        "color": "颜色", "lighting": "光线", "mood": "氛围",
+    }
     style_bits: list[str] = []
-    for key in ("visual_style", "style", "color_palette", "color", "lighting", "tone", "mood"):
+    seen_keys: set[str] = set()
+    for key, label in list(_C4_LABELS.items()) + list(_C4_LEGACY_LABELS.items()):
+        if key in seen_keys:
+            continue
         val = c4.get(key)
-        if val:
-            style_bits.append(f"{key}={val}")
+        if val not in (None, "", False):
+            style_bits.append(f"{label}({key})={val}")
+            seen_keys.add(key)
     if style_bits:
         parts.append("风格约束：" + "；".join(style_bits))
     # V4.167/E01–E03：产品事实边界、档位规则与迁移计划都要进入真实提示词。
@@ -217,7 +254,7 @@ def build_render_snapshot(db: Session, job) -> dict:
         seg.append(line)
     if seg:
         parts.append("分镜：" + "；".join(seg))
-    parts.append(video_evidence_context(analysis))
+    parts.append(video_evidence_context(evidence_analysis))
     parts.append(render_video_contract_block(prompt_contract))
     parts.append(render_lexicon_block(lexicon))
     parts.append(render_video_text_guard_block(text_guard))

@@ -1849,6 +1849,7 @@ export interface ImitateCreationScript {
   status?: string
   script_json?: Record<string, any>
   meta_json?: Record<string, any>
+  revision?: number        // V4.174/R10：乐观锁版本号，编辑时原样回传
   created_at?: string
 }
 
@@ -1910,9 +1911,13 @@ export const imitateVideoApi = {
     { method: 'POST', body: JSON.stringify(body) }),
   creationScript: (jobId: string) =>
     req<ImitateCreationScript>(`/api/imitate-video/jobs/${encodeURIComponent(jobId)}/creation-script`),
-  updateCreationScript: (jobId: string, scriptJson: Record<string, any>, note?: string) =>
+  // V4.174/R10：expected_revision 必带，服务端 409 表示本地脚本已过期，前端须重新拉取。
+  updateCreationScript: (jobId: string, scriptJson: Record<string, any>, note?: string,
+                         expectedRevision?: number | null) =>
     req<ImitateCreationScript>(`/api/imitate-video/jobs/${encodeURIComponent(jobId)}/creation-script`, {
-      method: 'PATCH', body: JSON.stringify({ script_json: scriptJson, note: note || '' }),
+      method: 'PATCH',
+      body: JSON.stringify({ script_json: scriptJson, note: note || '',
+                             expected_revision: expectedRevision ?? null }),
     }),
   confirmCreation: (jobId: string, feeAck: boolean) =>
     req<any>(`/api/imitate-video/jobs/${encodeURIComponent(jobId)}/confirm`,

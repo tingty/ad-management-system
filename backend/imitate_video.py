@@ -22,7 +22,7 @@ import uuid
 
 from sqlalchemy.orm import Session
 
-from models import CreativeAssetSource, GenerationJob, User, ImitateAnalysisScript
+from models import CreativeAssetSource, GenerationJob, User, ImitateAnalysisScript, ImitateCreationScript
 from creative_tasks import VIDEO_KINDS
 
 # 模仿创作视频在 generation_jobs.kind 中的取值
@@ -371,16 +371,25 @@ def list_tasks(db: Session, user: User) -> list[dict]:
                  .filter(ImitateAnalysisScript.script_id.in_(list(wanted))))
             if getattr(user, "id", None) is not None:
                 q = q.filter(ImitateAnalysisScript.owner_id == user.id)
-            rows = q.all()
-            by_sid = {r.script_id: r for r in rows}
+            by_sid = {r.script_id: r for r in q.all()}
+            # V4.174/R09：创作脚本按 job_id 从任务专属行取（owner 隔离），彻底与共享分析行隔离。
+            cq = db.query(ImitateCreationScript)
+            if getattr(user, "id", None) is not None:
+                cq = cq.filter(ImitateCreationScript.owner_id == user.id)
+            creation_by_job = {r.job_id: r for r in cq.all() if r.job_id}
             for sid, targets in wanted.items():
-                row = by_sid.get(sid)
-                if not row:
-                    continue
-                # V4.165/F06：逐个 view/key 独立取源，不能用 targets[0][1] 决定整行。
+                # V4.165/F06：逐个 view/key 独立取源。
                 for view, key in targets:
-                    payload = row.script_json if key == "analysis_script_json" else row.creation_json
-                    view[key] = (payload or {}).get("script_json") if isinstance(payload, dict) else None
+                    if key == "analysis_script_json":
+                        # V4.173/R08：row.script_json 本体即 A1–A10（无第二层 script_json）。
+                        row = by_sid.get(sid)
+                        view[key] = row.script_json if row and isinstance(row.script_json, dict) else None
+                    else:
+                        # V4.174/R09：优先任务专属行；旧任务降级读共享分析行 creation_json。
+                        crow = creation_by_job.get(view.get("job_id") or "")
+                        payload = (crow.creation_json if crow and crow.creation_json else None) or (
+                            (by_sid.get(sid).creation_json if by_sid.get(sid) else None) or {})
+                        view[key] = payload.get("script_json") if isinstance(payload, dict) else None
         except Exception:
             pass  # 脚本读取失败不影响任务列表主体
     return views

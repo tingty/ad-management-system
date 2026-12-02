@@ -209,6 +209,8 @@ export default function ImitateVideo() {
   const [creationDraft, setCreationDraft] = useState('')
   const [creationLoading, setCreationLoading] = useState(false)
   const [creationEditing, setCreationEditing] = useState(false)
+  // V4.174/R10：保存中锁定确认/出片，所有编辑请求带 revision；409 冲突后自动重载最新版本。
+  const [savingCreation, setSavingCreation] = useState(false)
   const [creatingScriptId, setCreatingScriptId] = useState('')
   const [confirmingId, setConfirmingId] = useState('')
   const [feeAck, setFeeAck] = useState(false)
@@ -352,9 +354,11 @@ export default function ImitateVideo() {
   }
 
   const patchCreation = async (nextScript: Record<string, any>, note: string, okText: string) => {
-    if (!creationTask) return
+    if (!creationTask || savingCreation) return
+    setSavingCreation(true)
     try {
-      const out = await imitateVideoApi.updateCreationScript(creationTask.job_id, nextScript, note)
+      const out = await imitateVideoApi.updateCreationScript(
+        creationTask.job_id, nextScript, note, creation?.revision ?? null)
       setCreation(out)
       setCreationDraft(JSON.stringify(out.script_json || {}, null, 2))
       setCreationEditing(false)
@@ -362,7 +366,18 @@ export default function ImitateVideo() {
       setMsg({ kind: 'ok', text: okText })
       await load()
     } catch (e: any) {
-      setMsg({ kind: 'err', text: e?.message || '创作脚本编辑失败' })
+      const detail = e?.detail
+      const conflict = e?.status === 409 &&
+        (detail?.blocked === 'revision_conflict' || /已被更新|请刷新后重试/.test(String(e?.message || '')))
+      if (conflict) {
+        setMsg({ kind: 'err', text: '创作脚本已被更新，请刷新后重试；已为你载入最新版本。' })
+        setFeeAck(false)
+        await openCreation(creationTask)
+      } else {
+        setMsg({ kind: 'err', text: e?.message || '创作脚本编辑失败' })
+      }
+    } finally {
+      setSavingCreation(false)
     }
   }
 
@@ -1130,7 +1145,8 @@ export default function ImitateVideo() {
                           <UiCheckRow checked={feeAck} onChange={setFeeAck}>
                             我已知晓成本预估与合规标注，确认并按此脚本开始出片（将产生费用）
                           </UiCheckRow>
-                          <UiButton variant="primary" block disabled={!feeAck || !!confirmingId || creationEditing}
+                          <UiButton variant="primary" block
+                            disabled={!feeAck || !!confirmingId || creationEditing || savingCreation}
                             onClick={() => void confirmAndRender(t)}>
                             {confirmingId === t.job_id ? '确认中…' : '确认生成'}
                           </UiButton>
@@ -1324,7 +1340,9 @@ export default function ImitateVideo() {
                 <UiStack>
                   <UiTextarea value={creationDraft} onChange={e => setCreationDraft(e.target.value)} className="ui-json-textarea" />
                   <UiActionRow>
-                    <UiButton variant="primary" block onClick={saveCreation}>保存创作脚本</UiButton>
+                    <UiButton variant="primary" block disabled={savingCreation} onClick={saveCreation}>
+                      {savingCreation ? '保存中…' : '保存创作脚本'}
+                    </UiButton>
                     <UiButton block onClick={() => { setCreationEditing(false); setCreationDraft(JSON.stringify(creation.script_json || {}, null, 2)) }}>取消</UiButton>
                   </UiActionRow>
                 </UiStack>
@@ -1342,7 +1360,8 @@ export default function ImitateVideo() {
                     <UiCheckRow checked={feeAck} onChange={setFeeAck}>
                       我已知晓上述预计消耗与合规标注，确认按此脚本开始出片（将产生费用）
                     </UiCheckRow>
-                    <UiButton variant="primary" block disabled={!feeAck || !!confirmingId || creationEditing}
+                    <UiButton variant="primary" block
+                      disabled={!feeAck || !!confirmingId || creationEditing || savingCreation}
                       onClick={() => void confirmAndRender(creationTask)}>
                       {confirmingId ? '确认中…' : '确认生成'}
                     </UiButton>
@@ -1355,7 +1374,7 @@ export default function ImitateVideo() {
                 <UiPanel title="继续出片" subtitle="脚本已确认，沿用同一幂等键重试 render，不会重复计费。">
                   <UiStack>
                     <div className="ui-message">若此前出片未启动，可继续；若供应商已受理，将命中幂等并返回原任务。</div>
-                    <UiButton variant="primary" block disabled={!!confirmingId}
+                    <UiButton variant="primary" block disabled={!!confirmingId || savingCreation}
                       onClick={() => void renderOnly(creationTask)}>
                       {confirmingId ? '出片请求中…' : '继续出片'}
                     </UiButton>

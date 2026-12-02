@@ -24,7 +24,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from models import ImitateAnalysisScript
+from models import ImitateAnalysisScript, ImitateCreationScript
 from providers import get_llm_with_info, finalize_invocation
 from imitate_creative_brief import (
     fidelity_rules, migration_plan, normalize_product_brief, product_claim_issues,
@@ -597,21 +597,30 @@ def creation_view(row: ImitateAnalysisScript) -> Optional[dict]:
         return None
     return {
         "script_id": row.script_id,
-        "job_id": row.job_id or "",
+        "job_id": getattr(row, "job_id", "") or "",
         "status": str(payload.get("status") or "ready"),
         "script_json": payload.get("script_json") or {},
         "meta_json": payload.get("meta_json") or {},
+        # V4.173/R10：revision 随视图下发，供前端下一次编辑做乐观锁比对。
+        "revision": int(getattr(row, "revision", 0) or payload.get("revision") or 0),
         "created_at": payload.get("generated_at") or (
             row.created_at.isoformat() if row.created_at else ""),
     }
 
 
 def get_creation_script(db: Session, owner_id: int | None, script_id: str) -> Optional[dict]:
-    q = db.query(ImitateAnalysisScript).filter(ImitateAnalysisScript.script_id == script_id)
+    # V4.174/R09：优先按专属创作行 ID 查；再按分析行 ID 降级查旧共享数据。
+    q = db.query(ImitateCreationScript).filter(ImitateCreationScript.script_id == script_id)
     if owner_id is not None:
-        q = q.filter(ImitateAnalysisScript.owner_id == owner_id)
+        q = q.filter(ImitateCreationScript.owner_id == owner_id)
     row = q.first()
-    return creation_view(row) if row else None
+    if row and row.creation_json:
+        return creation_view(row)
+    q2 = db.query(ImitateAnalysisScript).filter(ImitateAnalysisScript.script_id == script_id)
+    if owner_id is not None:
+        q2 = q2.filter(ImitateAnalysisScript.owner_id == owner_id)
+    legacy = q2.first()
+    return creation_view(legacy) if legacy else None
 
 
 def _write_creation(db: Session, row: ImitateAnalysisScript, *, script: dict, meta: dict,
@@ -633,6 +642,85 @@ def _analysis_row(db: Session, job, script_id: str) -> Optional[ImitateAnalysisS
     return q.first()
 
 
+def _job_id_of(job) -> str:
+    return str(getattr(job, "job_id", "") or "")
+
+
+def _creation_row_for_job(db: Session, job, analysis_script_id: str) -> Optional[ImitateCreationScript]:
+    """V4.174/R09：按 job_id + 分析脚本 ID 取任务专属创作行；无则返回 None。"""
+    jid = _job_id_of(job)
+    if not jid:
+        return None
+    q = db.query(ImitateCreationScript).filter(ImitateCreationScript.job_id == jid)
+    if getattr(job, "owner_id", None) is not None:
+        q = q.filter(ImitateCreationScript.owner_id == job.owner_id)
+    if analysis_script_id:
+        q = q.filter(ImitateCreationScript.source_analysis_script_id == analysis_script_id)
+    return q.order_by(ImitateCreationScript.revision.desc()).first()
+
+
+def _creation_row_by_id(db: Session, job, script_id: str) -> Optional[ImitateCreationScript]:
+    """V4.174/R09：按对外 creation_script_id 取任务专属行（owner + job 双重隔离）。"""
+    if not script_id:
+        return None
+    q = db.query(ImitateCreationScript).filter(ImitateCreationScript.script_id == script_id)
+    if getattr(job, "owner_id", None) is not None:
+        q = q.filter(ImitateCreationScript.owner_id == job.owner_id)
+    q = q.filter(ImitateCreationScript.job_id == _job_id_of(job))
+    return q.first()
+
+
+def _resolve_creation_source(db: Session, job, rid: str):
+    """V4.174/R09：解析创作脚本来源——优先任务专属行；旧任务降级读共享分析行（标 needs_review）。
+
+    rid 可能是新专属行 script_id（job.result_json.creation_script_id），也可能是旧分析行
+    script_id。两条路径都要覆盖，否则确认后的专属脚本在出片/编辑时会找不到。
+    返回 (携带 creation_json 的 row, 是否旧共享数据)。
+    """
+    owned = _creation_row_by_id(db, job, rid)
+    if owned is None:
+        owned = _creation_row_for_job(db, job, rid)
+    if owned is not None and owned.creation_json:
+        return owned, False
+    # 旧数据兼容：仅当专属行不存在时读共享分析行的 creation_json，且标为待核对。
+    legacy = _analysis_row(db, job, rid)
+    if legacy is not None and legacy.creation_json:
+        return legacy, True
+    return None, False
+
+
+def _write_creation_for_job(db: Session, job, analysis_script_id: str, *, script: dict,
+                            meta: dict, status: str) -> dict:
+    """V4.174/R09：写入任务专属创作行（revision 递增 + script_hash），不再改共享分析行。"""
+    jid = _job_id_of(job)
+    row = _creation_row_for_job(db, job, analysis_script_id)
+    if row is None:
+        row = ImitateCreationScript(
+            script_id=_uid("ics_"),
+            owner_id=getattr(job, "owner_id", None),
+            owner_name=getattr(job, "owner_name", "") or "",
+            job_id=jid,
+            source_analysis_script_id=analysis_script_id,
+            revision=1,
+        )
+        db.add(row)
+    else:
+        row.revision = int(row.revision or 1) + 1
+    payload = {"status": status, "script_json": script, "meta_json": meta,
+               "generated_at": meta.get("generated_at") or datetime.utcnow().isoformat() + "Z",
+               "revision": row.revision, "legacy_shared": False}
+    row.creation_json = payload
+    row.script_hash = _digest(script)
+    row.status = status
+    if status == "confirmed":
+        row.confirm_state = "confirmed"
+    elif status == "ready":
+        row.confirm_state = "draft"   # 编辑后旧确认作废，需重新确认（V4.173/R10 服务端侧）
+    row.updated_at = datetime.utcnow()
+    db.commit()
+    return creation_view(row) or {}
+
+
 async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
     """worker 编排：取分析脚本 → 冻结规格 → 真实 LLM 归纳 C1–C8 → 落库。"""
     req = job.request_json or {}
@@ -651,10 +739,12 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
                          "spec": spec, "options": opts, "fidelity": req.get("structure_fidelity"),
                          "brief": req.get("product_brief"),
                          "direction": req.get("creative_direction")})
-    existing = row.creation_json or {}
+    # V4.174/R09：缓存只读本任务专属创作行，不再读共享分析行的 creation_json。
+    owned = _creation_row_for_job(db, job, sid)
+    existing = (owned.creation_json if owned else None) or {}
     emeta = existing.get("meta_json") or {}
     if emeta.get("cache_key") == cache_key and existing.get("script_json"):
-        return {**(creation_view(row) or {}), "status": "ok", "cached": True}
+        return {**(creation_view(owned) or {}), "status": "ok", "cached": True}
     if llm_pair is None:
         if creation_model_gate(db):
             return {"status": "unavailable", "reason": "文案模型未就绪或测试未通过，拒绝生成脚本"}
@@ -703,26 +793,50 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
                                    for k in ("product_url", "product_analysis", "selling_points"))
             else "none"),
         "fidelity_rules_version": FRAMEWORK_VERSION,
-        # V4.172/N02：统一创作上下文快照随脚本冻结，供确认/出片/展示共用同一来源结论。
+        # V4.172/N02 + V4.174/R12：统一创作上下文快照随脚本冻结。
+        # 必须保留用户事实/可见观察/待核项，出片证据适配层才能区分事实与推断；
+        # 旧版只存计数摘要，无法支撑 R12，已从本版起改为完整结构化快照。
         "creation_context": {
+            "framework_version": context.get("framework_version"),
             "source": context.get("source"),
+            "user_facts": list(context.get("user_facts") or []),
+            "observed_facts": list(context.get("observed_facts") or []),
+            "claims_needing_review": list(context.get("claims_needing_review") or []),
             "warnings": list(context.get("warnings") or []),
-            "observed_count": len(context.get("observed_facts") or []),
-            "user_fact_count": len(context.get("user_facts") or []),
+            "source_refs": context.get("source_refs") or {},
+            "summary": {
+                "observed_count": len(context.get("observed_facts") or []),
+                "user_fact_count": len(context.get("user_facts") or []),
+            },
         },
     }
-    out = _write_creation(db, row, script=script, meta=meta, status="ready")
+    # V4.174/R09：写任务专属行，分析行保持不可变；不同任务不再互相覆盖。
+    out = _write_creation_for_job(db, job, sid, script=script, meta=meta, status="ready")
     return {**out, "status": "ok", "cached": False}
 
 
-def revise_creation_script(db: Session, job, *, patch: dict, note: str = "") -> dict:
-    """用户编辑后重新归一化：规格仍由代码冻结，成本按新镜数重算。"""
-    sid = str(((job.result_json or {}).get("creation_script_id")) or
+def revise_creation_script(db: Session, job, *, patch: dict, note: str = "",
+                           expected_revision: int | None = None) -> dict:
+    """用户编辑后重新归一化：规格仍由代码冻结，成本按新镜数重算。
+
+    V4.173/R10：expected_revision 乐观锁——冲突返回 revision_conflict，由路由转 409。
+    """
+    rid = str(((job.result_json or {}).get("creation_script_id")) or
               ((job.result_json or {}).get("analysis_script_id")) or "")
-    row = _analysis_row(db, job, sid)
+    row, _legacy = _resolve_creation_source(db, job, rid)
     if not row or not row.creation_json:
         return {"status": "unavailable", "reason": "创作脚本不存在或无权访问"}
+    # 乐观锁：编辑基于的 revision 必须与当前一致，避免连续快速保存后写覆盖。
+    current_rev = int(getattr(row, "revision", 0) or 0)
+    if expected_revision is not None and current_rev and int(expected_revision) != current_rev:
+        return {"status": "blocked", "reason": "创作脚本已被更新，请刷新后重试",
+                "blocked": "revision_conflict", "current_revision": current_rev}
     payload = row.creation_json
+    # 归一化所需的 A1–A10 分析来源：专属行按 source_analysis_script_id 取，旧共享行即自身。
+    a_sid = str(getattr(row, "source_analysis_script_id", "") or
+                (job.result_json or {}).get("analysis_script_id") or rid)
+    analysis_row = _analysis_row(db, job, a_sid)
+    analysis_with = (analysis_row.script_json if analysis_row else None) or {}
     script = dict(payload.get("script_json") or {})
     incoming = patch.get("script_json") if isinstance(patch, dict) and "script_json" in patch else patch
     if isinstance(incoming, dict):
@@ -743,9 +857,10 @@ def revise_creation_script(db: Session, job, *, patch: dict, note: str = "") -> 
     meta["revised_at"] = datetime.utcnow().isoformat() + "Z"
     # 修改后旧幂等键失效；V4.149 提交前必须重新确认生成新键。
     meta.pop("idempotency_key", None)
-    script = normalize_creation(script, analysis=row.script_json or {}, job=job,
+    script = normalize_creation(script, analysis=analysis_with, job=job,
                                 spec=spec, meta=meta)
-    out = _write_creation(db, row, script=script, meta=meta, status="ready")
+    # V4.174/R09：写回任务专属行（revision 递增），旧共享行只读不写。
+    out = _write_creation_for_job(db, job, a_sid, script=script, meta=meta, status="ready")
     return {**out, "status": "ok"}
 
 
@@ -754,22 +869,29 @@ def confirm_creation_script(db: Session, job, *, fee_ack: bool = False) -> dict:
     if not fee_ack:
         return {"status": "blocked", "reason": "请确认已知晓成本预估后再提交生成"}
     rid = (job.result_json or {}).get("creation_script_id") or (job.result_json or {}).get("analysis_script_id")
-    row = _analysis_row(db, job, str(rid or ""))
+    row, legacy = _resolve_creation_source(db, job, str(rid or ""))
     if not row or not row.creation_json:
         return {"status": "blocked", "reason": "创作脚本不存在或无权访问"}
     payload = row.creation_json
     script = payload.get("script_json") or {}
+    # 旧共享数据带 needs_review 标记，不自动带入新费用确认；提示用户重新生成专属脚本。
+    _legacy_warn = bool(legacy)
     req = getattr(job, "request_json", None) or {}
     issues = validate_for_confirm(script, target_duration_sec=req.get("target_duration_sec") or 0)
     if issues:
         return {"status": "blocked", "reason": "创作脚本未通过确认闸门：" + "、".join(issues[:5]),
                 "issues": issues}
     meta = dict(payload.get("meta_json") or {})
+    # V4.174/R09：旧共享数据首次确认会迁到任务专属行，若用行自身 ID 做幂等键，
+    # 迁移前后会出现两个键，导致重复确认/重复计费。锚点固定为分析脚本 ID。
+    a_sid = str(getattr(row, "source_analysis_script_id", "") or
+                meta.get("analysis_script_id") or
+                (job.result_json or {}).get("analysis_script_id") or rid)
     # 幂等键排除它自己，避免第一次确认写入 C8.idempotency_key 后第二次算出不同 key。
     key_script = copy.deepcopy(script)
     if isinstance(key_script.get("C8"), dict):
         key_script["C8"].pop("idempotency_key", None)
-    key = _digest({"job_id": job.job_id, "script_id": row.script_id,
+    key = _digest({"job_id": job.job_id, "script_id": a_sid,
                    "script": key_script, "v": FRAMEWORK_VERSION})
     if meta.get("status") == "confirmed" and meta.get("idempotency_key") == key:
         return {"status": "ok", "idempotent": True, "idempotency_key": key,
@@ -777,8 +899,11 @@ def confirm_creation_script(db: Session, job, *, fee_ack: bool = False) -> dict:
     meta["status"] = "confirmed"
     meta["idempotency_key"] = key
     meta["confirmed_at"] = datetime.utcnow().isoformat() + "Z"
+    if _legacy_warn:
+        meta["legacy_shared_needs_review"] = True
     script = copy.deepcopy(script)
     script.setdefault("C8", {})["idempotency_key"] = key
-    out = _write_creation(db, row, script=script, meta=meta, status="confirmed")
+    # V4.174/R09：确认写任务专属行，分析行保持不可变。
+    out = _write_creation_for_job(db, job, a_sid, script=script, meta=meta, status="confirmed")
     return {**out, "status": "ok", "idempotent": False, "idempotency_key": key,
             "cost_estimate": (script.get("C8") or {}).get("estimated_cost") or {}}

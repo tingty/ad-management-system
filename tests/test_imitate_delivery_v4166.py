@@ -64,7 +64,9 @@ class TestDeliveryContractV4166(unittest.TestCase):
         self.assertIn("分析草稿仅在本页供核对，不作为出片依据", self.page)
 
     def test_02_save_disables_confirm(self):
-        self.assertIn("disabled={!feeAck || !!confirmingId || creationEditing}", self.page)
+        # V4.174/R10：保存中同样锁住确认，且保存按钮自身也禁用，避免旧 revision 覆盖新版本。
+        self.assertIn("disabled={!feeAck || !!confirmingId || creationEditing || savingCreation}", self.page)
+        self.assertIn("disabled={savingCreation}", self.page)
 
     def test_03_single_flow_task_selector(self):
         self.assertIn("visibleTask ? [visibleTask].map(t => (", self.page)
@@ -107,7 +109,8 @@ class TestRenderCompilationV4166(unittest.TestCase):
     def _snapshot(self, job, row):
         import imitate_render as ir
         db = mock.Mock()
-        with mock.patch.object(ir.ics, "_analysis_row", return_value=row), \
+        with mock.patch.object(ir.ics, "_resolve_creation_source", return_value=(row, False)), \
+             mock.patch.object(ir.ics, "_analysis_row", return_value=row), \
              mock.patch.object(ir, "repair_video_text",
                                side_effect=lambda p, a, o, l: (p, {"status": "ok", "text_policy": "none"}, 0)), \
              mock.patch.object(ir, "audit_video_plan", return_value={"status": "ok"}):

@@ -139,7 +139,8 @@ class TestRenderBridge(unittest.TestCase):
             script_json={},
         )
         db = mock.Mock()
-        with mock.patch.object(ir.ics, "_analysis_row", return_value=row):
+        with mock.patch.object(ir.ics, "_resolve_creation_source", return_value=(row, False)), \
+             mock.patch.object(ir.ics, "_analysis_row", return_value=row):
             out = ir.build_render_snapshot(db, job)
         self.assertEqual("blocked", out["status"])
         self.assertIn("确认", out["reason"])
@@ -156,7 +157,8 @@ class TestRenderBridge(unittest.TestCase):
             script_json={},
         )
         db = mock.Mock()
-        with mock.patch.object(ir.ics, "_analysis_row", return_value=row):
+        with mock.patch.object(ir.ics, "_resolve_creation_source", return_value=(row, False)), \
+             mock.patch.object(ir.ics, "_analysis_row", return_value=row):
             out = ir.build_render_snapshot(db, job)
         self.assertEqual("blocked", out["status"])
         self.assertIn("镜头", out["reason"])
@@ -185,7 +187,8 @@ class TestRenderBridge(unittest.TestCase):
             script_json={"A1": {"product": "TestApp"}},
         )
         db = mock.Mock()
-        with mock.patch.object(ir.ics, "_analysis_row", return_value=row), \
+        with mock.patch.object(ir.ics, "_resolve_creation_source", return_value=(row, False)), \
+             mock.patch.object(ir.ics, "_analysis_row", return_value=row), \
              mock.patch.object(ir, "repair_video_text",
                                side_effect=lambda p, a, o, l: (p, {"status": "ok", "text_policy": "none"}, 0)), \
              mock.patch.object(ir, "audit_video_plan", return_value={"status": "ok"}):

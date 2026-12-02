@@ -64,8 +64,9 @@ class TestDataSnapshotV4165(unittest.TestCase):
         self.assertIn("evidence_version=ias.FRAMEWORK_VERSION", self.router)
 
     def test_07_list_scripts_read_independently(self):
-        self.assertIn('payload = row.script_json if key == "analysis_script_json" else row.creation_json',
-                      self.video)
+        # V4.174/R09：分析脚本仍从共享分析行读，创作脚本改从任务专属行按 job_id 读。
+        self.assertIn('if key == "analysis_script_json":', self.video)
+        self.assertIn('creation_by_job.get(view.get("job_id") or "")', self.video)
         self.assertNotIn('row.creation_json if "creation_script_json" in targets[0][1]', self.video)
 
     def test_08_list_scripts_owner_isolated(self):
