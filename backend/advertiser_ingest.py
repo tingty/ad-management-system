@@ -23,8 +23,9 @@ from typing import Any, Iterable
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+import advertiser_api
 from migrations import CJ_TEMPLATE_ID
-from models import ApiFactExt, ApiFactItem, ApiSourceRecord, ApiUnifiedFact
+from models import ApiConnection, ApiFactExt, ApiFactItem, ApiSourceRecord, ApiUnifiedFact
 
 # V4.138 / P4：语义源路径从映射配置反查，避免把 CJ 字段名写死在业务代码。
 # 目标字段 → 缺省源路径（兼容未登记该目标的旧模板）
@@ -123,6 +124,23 @@ def _observed_paths(record: dict) -> set[str]:
         else:
             paths.add(key)
     return paths
+
+
+def _connection_name(db: Session, connection_id: int | None) -> str:
+    """V4.156：取连接名（用户在 API 对接填的广告主名称）作报表溯源列。"""
+    if not connection_id:
+        return ""
+    try:
+        row = db.query(ApiConnection).filter_by(id=connection_id).first()
+        return str(row.name or "") if row else ""
+    except Exception:
+        return ""
+
+
+def _template_name(template_id: str | None) -> str:
+    """V4.156：取模板中文名（如 PartnerStack / CJ Publisher Commissions）。"""
+    tpl = advertiser_api.template_by_code(template_id or "")
+    return str((tpl or {}).get("name") or template_id or "")
 
 
 def mapping_rows(db: Session, template_id: str = CJ_TEMPLATE_ID) -> list[tuple[str, str, str]]:
@@ -246,6 +264,11 @@ def ingest_records(db: Session, *, records: list[dict], connection_id: int | Non
     ext_source = semantic_source(db, template_id, "source_record.external_id")
     sale_source = semantic_source(db, template_id, "fact.sale_amount_usd")
     order_source = semantic_source(db, template_id, "fact.order_id")
+    # V4.156：报表溯源元数据——连接名（用户填的广告主名称）与模板中文名。
+    # 一次查出后随每条事实行落库，报表列直接读 f.connection_name / f.template_name，
+    # 避免报表层 JOIN 连接表或前端硬编码模板 code→中文名映射。
+    conn_name = _connection_name(db, connection_id)
+    tpl_name = _template_name(template_id)
     stats = {
         "fetched": len(records), "inserted": 0, "updated": 0,
         "unchanged": 0, "skipped": 0, "void_recalculated": 0, "warnings": [],
@@ -293,6 +316,7 @@ def ingest_records(db: Session, *, records: list[dict], connection_id: int | Non
         values.update({
             "source_record_id": source.id, "external_id": external_id,
             "template_id": template_id, "connection_id": connection_id, "run_id": run_id,
+            "connection_name": conn_name, "template_name": tpl_name,
         })
         if fact is None:
             db.add(ApiUnifiedFact(**values))

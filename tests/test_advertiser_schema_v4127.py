@@ -34,6 +34,8 @@ NEW_TABLES = [
 TECH_COLS = {
     "id", "source_record_id", "external_id", "template_id", "connection_id",
     "run_id", "original", "original_action_id", "created_at", "updated_at",
+    # V4.156：报表溯源元数据（连接名 / 模板名），归技术列，不计入 20 业务字段
+    "connection_name", "template_name",
 }
 BUSINESS_COLS = [
     "commission_id", "advertiser_name", "order_id", "event_date", "campaign_name",
@@ -122,17 +124,19 @@ class TestIdempotencyAndLegacy(_IsolatedDB):
         self.assertTrue(v["tables_ok"])
         self.assertTrue(v["view_ok"])
         self.assertEqual(v["business_fields"], 20)
-        self.assertEqual(v["label_count"], 20)
+        self.assertEqual(v["label_count"], 22)   # V4.156：新增广告主/模板两列展示名
         self.assertIn("V4.127.1", v["versions"])
 
 
 class TestFieldLabels(_IsolatedDB):
     def test_twenty_fact_labels_and_six_order_labels(self):
         fact = self.q("SELECT column_key, label, visible, enum_map_json FROM api_field_label WHERE scope='fact'")
-        self.assertEqual(len(fact), 20)
+        self.assertEqual(len(fact), 22)   # V4.156：新增广告主/模板两列
         labels = {r[0]: r[1] for r in fact}
         self.assertEqual(labels["campaign_name"], "品牌名称")     # ← advertiserName 口径
         self.assertEqual(labels["action_status"], "订单状态")
+        self.assertEqual(labels["connection_name"], "广告主")
+        self.assertEqual(labels["template_name"], "模板")
         enum_map = json.loads([r[3] for r in fact if r[0] == "action_status"][0])
         self.assertIn("new", enum_map)
         self.assertNotIn("REVERSED", enum_map)
@@ -146,7 +150,7 @@ class TestFieldLabels(_IsolatedDB):
 
     def test_seed_does_not_duplicate_on_rerun(self):
         self.migrations.ensure_schema()
-        self.assertEqual(len(self.q("SELECT 1 FROM api_field_label WHERE scope='fact'")), 20)
+        self.assertEqual(len(self.q("SELECT 1 FROM api_field_label WHERE scope='fact'")), 22)
 
 
 class TestOrderView(_IsolatedDB):

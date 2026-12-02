@@ -485,6 +485,9 @@ class ApiUnifiedFact(Base):
     run_id = Column(Integer, nullable=True, index=True)
     original = Column(Boolean, nullable=True)          # original=true 原始单 / false 修正 delta
     original_action_id = Column(String(128), nullable=True, index=True)
+    # V4.156：报表溯源元数据（连接名 + 模板中文名），落库快照，属技术列非上游业务字段
+    connection_name = Column(String(255), nullable=True, index=True)   # api_connection.name（用户填的广告主名称）
+    template_name = Column(String(128), nullable=True)                 # 模板中文名（如 PartnerStack / Rakuten Advertising）
     # ---- 20 个业务字段 ----
     commission_id = Column(String(64), nullable=True, index=True)      # 1 ID（复用，兼幂等键）
     advertiser_name = Column(String(255), nullable=True)               # 2 广告主名称

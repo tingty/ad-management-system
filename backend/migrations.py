@@ -56,6 +56,11 @@ FIELD_LABEL_SEED = [
     # column_key, label, unit, format, sort_no, visible, enum_map
     ("commission_id",          "ID / 佣金ID",      None,  "text",     1, True,  None),
     ("advertiser_name",        "广告主名称",        None,  "text",     2, True,  None),
+    # V4.156：报表溯源列——广告主（连接名）与模板，方便识别数据归属。
+    # sort_no 与 advertiser_name 同为 2，ORDER BY sort_no,id 使其紧跟其后，
+    # 不重排其他列（seed 对已存在行不更新，重排会造成新旧库顺序不一致）。
+    ("connection_name",        "广告主",            None,  "text",     2, True,  None),
+    ("template_name",          "模板",              None,  "text",     2, True,  None),
     ("order_id",               "订单号",            None,  "text",     3, True,  None),
     ("event_date",             "日期（事件日期）",  None,  "date",     4, True,  None),
     ("campaign_name",          "品牌名称",          None,  "text",     5, True,  None),
@@ -449,6 +454,37 @@ def _migrate_v4150_1(conn) -> str:
     return f"Rakuten Advertising 字段映射登记新增 {added} 行；交易类型枚举已补充"
 
 
+def _migrate_v4156_1(conn) -> str:
+    """V4.156.1：报表新增「广告主（连接名）」「模板」两列。
+
+    物理列由 ensure_schema 的 create_all + ALTER 自动补齐；本迁移负责：
+      1) 幂等补两行展示名配置（老库已有 seed 不含新列，靠 _seed_field_labels 补）；
+      2) 回填历史事实行的溯源元数据，避免老数据两列为空显示「—」。
+    模板中文名用代码内 PRESET_TEMPLATES 的名称，不写死在 SQL 里。
+    """
+    labels_added = _seed_field_labels(conn)
+    have = {c["name"] for c in inspect(conn).get_columns("api_unified_fact")}
+    backfilled = 0
+    if "connection_name" in have and "template_name" in have:
+        # 连接名：按 connection_id 关联 api_connection.name
+        conn.execute(text("""UPDATE api_unified_fact
+            SET connection_name = (SELECT c.name FROM api_connection c
+                                   WHERE c.id = api_unified_fact.connection_id)
+            WHERE (connection_name IS NULL OR connection_name = '')
+              AND connection_id IS NOT NULL"""))
+        backfilled = conn.execute(text("SELECT changes()")).scalar() or 0
+        # 模板名：按 template_id 映射模板中文名（从代码常量读，避免硬编码渠道名）
+        try:
+            import advertiser_api
+            for tpl in advertiser_api.PRESET_TEMPLATES:
+                conn.execute(text("""UPDATE api_unified_fact SET template_name = :n
+                    WHERE template_id = :t AND (template_name IS NULL OR template_name = '')"""),
+                    {"n": str(tpl.get("name") or tpl.get("code") or ""), "t": str(tpl.get("code") or "")})
+        except Exception:
+            pass
+    return f"报表溯源列展示名新增 {labels_added} 行；历史事实行回填连接名 {backfilled} 行"
+
+
 def _current_order_view_sql(conn) -> str:
     """优先用库中持久化的视图定义（改名后已同步），否则用代码内默认定义。"""
     row = conn.execute(
@@ -574,6 +610,7 @@ MIGRATIONS = [
     ("V4.145.1", "imitate_video_skeleton", _migrate_v4145_1),
     ("V4.148.1", "imitate_creation_script", _migrate_v4148_1),
     ("V4.150.1", "advertiser_rakuten_field_map", _migrate_v4150_1),
+    ("V4.156.1", "advertiser_report_trace_columns", _migrate_v4156_1),
 ]
 
 
@@ -721,7 +758,8 @@ def verify_schema() -> dict:
         "view_ok": ORDER_VIEW_NAME in set(insp.get_view_names()) or ORDER_VIEW_NAME in tables,
         "business_fields": len([c for c in fact_cols if c not in {
             "id", "source_record_id", "external_id", "template_id", "connection_id",
-            "run_id", "original", "original_action_id", "created_at", "updated_at"}]),
+            "run_id", "original", "original_action_id", "created_at", "updated_at",
+            "connection_name", "template_name"}]),
         "label_count": len(set(labels)),
         "map_count": int(map_count or 0),
         "versions": list(versions),
