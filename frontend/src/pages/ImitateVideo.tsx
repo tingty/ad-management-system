@@ -9,6 +9,10 @@
  *         逐镜快捷编辑与全量 JSON 编辑；本版确认后只停在 creation_confirmed。
  * V4.149：按系统级 UI 规范重构——输入 / 下拉 / 文本域 / 按钮统一复用创意工作台样式；
  *         页面全部改为自上而下布局，任务列表由宽表改为纵向卡片，统一高度与间距。
+ * V4.157：参考来源单选 + 链接自动截取；五阶段工作流（服务端 stage/status 唯一推导）；
+ *         确认后经独立 render 端点打通真实付费出片。
+ * V4.158：修复任务列表出现多条相同流程的问题——只展示最新一条任务的唯一流程子模块，
+ *         不再对每条任务各渲染一份五阶段进度条与折叠面板。
  *
  * 业务逻辑保持不变；本版只改 UI 结构与样式。
  */
@@ -600,7 +604,9 @@ export default function ImitateVideo() {
         {!loading && items.length === 0 && <div className="ui-empty">暂无任务，请先在上方提交参考视频。</div>}
         {!loading && items.length > 0 && (
           <div className="ui-task-list">
-            {items.map(t => (
+            {/* V4.158：任务列表只展示最新一条任务的唯一流程子模块，不再逐条渲染重复进度条。
+                list_tasks 已按 created_at.desc() 排序，items[0] 即最新任务。 */}
+            {items.slice(0, 1).map(t => (
               <div className="ui-task-card" key={t.job_id}>
                 <div className="ui-task-title">{t.name || t.job_id}</div>
                 <div className="ui-task-id">任务号：{t.job_id}</div>
