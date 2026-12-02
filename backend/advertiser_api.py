@@ -435,8 +435,8 @@ def _redact_text(text: str, token: str = "", secrets: Optional[list[str]] = None
     return re.sub(r"Bearer\s+\S+", "Bearer ***", s, flags=re.I)
 
 
-def _redact_record(record: dict, token: str = "", secrets: Optional[list[str]] = None) -> dict:
-    """脱敏单条明细（递归处理容器中的字符串）。"""
+def _redact_record(record: Any, token: str = "", secrets: Optional[list[str]] = None) -> Any:
+    """脱敏单条明细（递归处理容器中的字符串）；支持 dict / list / 标量。"""
     def walk(value):
         if isinstance(value, str):
             return _redact_text(value, token, secrets)
@@ -445,7 +445,8 @@ def _redact_record(record: dict, token: str = "", secrets: Optional[list[str]] =
         if isinstance(value, dict):
             return {k: walk(v) for k, v in value.items()}
         return value
-    return walk(record) if isinstance(record, dict) else record
+    # V4.159：顶层数组也必须脱敏（Rakuten / Awin REST 响应常见），不能因容器类型跳过。
+    return walk(record)
 
 
 def _expand_credential_template(value: Any, parts: dict) -> Any:
@@ -536,10 +537,16 @@ async def resolve_credential(template_code: str, token: str, *,
 
 def _test_envelope(*, ok: bool, error: str, count: int, http_code: int,
                    url: str = "", payload: Optional[dict] = None,
-                   response_text: str = "", response: Optional[dict] = None,
+                   response_text: str = "", response: Any = None,
                    **extra) -> dict:
-    """V4.128 / V4.129：所有返回路径共用同一契约，保证右侧滑窗永远有完整请求/响应可看。"""
+    """V4.128 / V4.129：所有返回路径共用同一契约，保证右侧滑窗永远有完整请求/响应可看。
+
+    V4.159：response 允许 list（Rakuten / Awin 等 REST 模板可能返回顶层数组），
+    由 ApiTestOut.response: Optional[Any] 承接，不再因序列化触发 500。
+    """
     from datetime import datetime, timezone
+    if response is not None and not isinstance(response, (dict, list)):
+        response = {"value": response}
     result = {
         "ok": bool(ok),
         "error": error or "",
@@ -554,7 +561,8 @@ def _test_envelope(*, ok: bool, error: str, count: int, http_code: int,
         "payload_complete": False,
         "max_commission_id": "",
         # V4.129：明确请求对象与真正拉到的明细条数（count 仍保留官方包装层语义）
-        "record_object": "PublisherCommission",
+        # V4.159：默认值不再写死 CJ，由 test_connection 的 _env 按模板注入。
+        "record_object": "",
         "record_count": 0,
         "sample_records": [],
         "hint": "",
@@ -581,9 +589,15 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
     url = (endpoint or "").strip() or ((tpl or {}).get("default_endpoint") or "")
 
     # V4.131：所有返回路径都带上实际查询窗口，滑窗可据此判断"为什么没有明细"
+    # V4.159：失败路径也带模板自身的明细对象与方法，避免 Rakuten 测试失败时仍显示
+    # "PublisherCommission / POST" 这类 CJ 残留文案。
     def _env(**kwargs) -> dict:
         kwargs.setdefault("window_since", since_event_date)
         kwargs.setdefault("window_before", before_event_date)
+        kwargs.setdefault("record_object", (tpl or {}).get("record_object") or "")
+        kwargs.setdefault("request_method",
+                          ((tpl or {}).get("protocol") or {}).get("http_method")
+                          or (tpl or {}).get("method") or "POST")
         return _test_envelope(**kwargs)
 
     if not tpl:

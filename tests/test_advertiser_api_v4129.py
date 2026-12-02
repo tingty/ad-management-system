@@ -128,7 +128,8 @@ class TestDetailResult(unittest.TestCase):
         out = asyncio.run(advertiser_api.test_connection(
             template_code="unknown", endpoint="", token="", cid="",
             since_event_date="a", before_event_date="b"))
-        self.assertEqual(out["record_object"], "PublisherCommission")
+        # V4.159：失败路径不再回退到 CJ 的 PublisherCommission；未知模板无明细对象。
+        self.assertEqual(out["record_object"], "")
         self.assertEqual(out["record_count"], 0)
         self.assertEqual(out["sample_records"], [])
 

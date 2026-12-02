@@ -35,8 +35,6 @@ const DEFAULT_SCHEDULE: ApiSchedule = {
   enabled: false, frequency: 'daily', hour: 2, lookback_days: 7, backfill_days: 90,
 }
 const CJ_TEMPLATE = 'CJ联盟'
-const PUBLISHER_COMMISSION_DESC =
-  'A record of a publisher commission event, potentially including items purchased and advertiser-supplied custom attributes.'
 
 // V4.137：查询窗口按北京时间取日期，避免浏览器处于 UTC 时默认窗口偏移一天。
 function daysAgo(n: number): string {
@@ -65,7 +63,7 @@ function statusClass(c: ApiConnection): string {
   return c.last_test_ok ? 'ok' : 'fail'
 }
 
-function statusDetail(c: ApiConnection): string[] {
+function statusDetail(c: ApiConnection, recordObject = '明细'): string[] {
   if (c.last_test_ok === null || c.last_test_ok === undefined) {
     return ['尚未进行接口测试', '点击列表最后一列「测试」发起一次真实请求']
   }
@@ -73,7 +71,7 @@ function statusDetail(c: ApiConnection): string[] {
   if (c.last_test_ok) {
     return [
       `HTTP ${c.last_test_http_code || 200} · 请求成功`,
-      `拉取 ${c.last_test_count ?? 0} 条 PublisherCommission 订单佣金明细`,
+      `拉取 ${c.last_test_count ?? 0} 条 ${recordObject} 订单佣金明细`,
       `测试时间：${when}`,
     ]
   }
@@ -271,7 +269,7 @@ export default function AdvertiserApi() {
     try {
       const r = await advertiserApi.testConnection({ connection_id: settingsId })
       setMsg(r.ok
-        ? { kind: 'ok', text: `测试成功：HTTP ${r.http_code}，拉取 ${r.record_count ?? 0} 条 PublisherCommission 明细` }
+        ? { kind: 'ok', text: `测试成功：HTTP ${r.http_code}，拉取 ${r.record_count ?? 0} 条 ${r.record_object || '订单佣金'} 明细` }
         : { kind: 'err', text: `测试失败：HTTP ${r.http_code || '—'} · ${r.error || '接口返回异常'}` })
       await load()
     } catch (e: any) { setMsg({ kind: 'err', text: e?.message || '测试失败' }) }
@@ -349,6 +347,18 @@ export default function AdvertiserApi() {
   const drawerResult = testDrawer?.result || null
   const drawerStatus = testDrawer?.loading ? 'idle' : drawerResult?.ok ? 'ok' : 'fail'
   const sampleRecords = (drawerResult?.sample_records || []) as Record<string, any>[]
+  // V4.159：抽屉文案按「当前连接 → 模板」动态推导，不再写死 CJ 的 PublisherCommission / GraphQL / Bearer。
+  const drawerConn = testDrawer ? connections.find(c => c.id === testDrawer.id) : undefined
+  const drawerTpl = templates.find(t => t.code === drawerConn?.template_code)
+  const isRestTpl = (drawerTpl?.method || '').toUpperCase() === 'GET'
+  const drawerRecord = drawerResult?.record_object || drawerTpl?.record_object || '订单佣金明细'
+  const drawerRecordDesc = drawerTpl?.record_object_desc || ''
+  const drawerAuthText = drawerTpl?.credential_compose?.parts?.includes('client_secret')
+    ? 'Client ID / Client Secret 自动换取 access token，并注入 SID 请求头；凭据不回显。'
+    : drawerTpl?.auth_type === 'query_param'
+      ? '访问令牌经 URL 查询参数传递 · 已脱敏，不回显。'
+      : 'Authorization: Bearer **** · Token 不回显。'
+  const sampleColumns = Array.from(new Set(sampleRecords.flatMap(r => Object.keys(r)))).slice(0, 8)
 
   return (
     <div className="ad-data-page">
@@ -410,7 +420,7 @@ export default function AdvertiserApi() {
 
       {hover && hovered && (
         <div className="ad-status-pop" style={{ left: hover.x, top: hover.y + 6 }}>
-          {statusDetail(hovered).map((line, i) => <span key={i}>{line}</span>)}
+          {statusDetail(hovered, templates.find(t => t.code === hovered.template_code)?.record_object || '明细').map((line, i) => <span key={i}>{line}</span>)}
         </div>
       )}
 
@@ -431,9 +441,11 @@ export default function AdvertiserApi() {
               <div className="ad-object-banner">
                 <span className="ad-object-tag">请求对象</span>
                 <div>
-                  <b>PublisherCommission</b>
-                  <span>{PUBLISHER_COMMISSION_DESC}</span>
-                  <span>查询字段 publisherCommissions → records[] 逐条订单佣金明细（含 items 与广告主自定义属性），不是 count 统计报表。</span>
+                  <b>{drawerRecord}</b>
+                  <span>{drawerRecordDesc}</span>
+                  <span>{isRestTpl
+                    ? 'REST 接口逐条拉取订单佣金明细，不是聚合统计报表。'
+                    : '查询字段 publisherCommissions → records[] 逐条订单佣金明细（含 items 与广告主自定义属性），不是 count 统计报表。'}</span>
                 </div>
               </div>
 
@@ -488,7 +500,7 @@ export default function AdvertiserApi() {
                 <p className="ad-drawer-hint">
                   {drawerResult?.window_since && drawerResult?.window_before
                     ? `本次实际查询：${drawerResult.window_since.slice(0, 10)} ~ ${drawerResult.window_before.slice(0, 10)}（UTC 事件日期，单次跨度 ≤ 31 天）。`
-                    : '默认近 7 天。CJ 佣金明细通常延迟 1–3 天，窗口太短会返回空明细。'}
+                    : '默认近 7 天；窗口太短可能返回空明细，可在上方调整后重新测试。'}
                 </p>
                 {drawerResult?.hint && <div className="ad-msg info">{drawerResult.hint}</div>}
               </section>
@@ -503,9 +515,9 @@ export default function AdvertiserApi() {
                   <span className="ad-method">{drawerResult?.request_method || 'POST'}</span>
                   <code>{drawerResult?.request_url || '—'}</code>
                 </div>
-                <p className="ad-drawer-hint">Authorization: Bearer **** · Token 不回显；查询窗口为最近 1 天的事件日期，请求 publisherCommissions.records。</p>
+                <p className="ad-drawer-hint">{drawerAuthText}</p>
                 <details className="ad-drawer-details" open>
-                  <summary>请求内容 · GraphQL</summary>
+                  <summary>请求内容 · {isRestTpl ? 'REST 参数' : 'GraphQL'}</summary>
                   <pre>{pretty(drawerResult?.request_body)}</pre>
                 </details>
               </section>
@@ -514,16 +526,16 @@ export default function AdvertiserApi() {
                 <div className="ad-drawer-sec-head">
                   <span className="ad-step">02</span>
                   <h4>订单佣金明细</h4>
-                  <span className="ad-drawer-sec-note">PublisherCommission · 最多 10 条</span>
+                  <span className="ad-drawer-sec-note">{drawerRecord} · 最多 10 条</span>
                 </div>
                 {testDrawer.loading ? (
-                  <div className="ad-drawer-loading">正在拉取 PublisherCommission 明细…</div>
+                  <div className="ad-drawer-loading">正在拉取 {drawerRecord} 明细…</div>
                 ) : !drawerResult?.ok ? (
-                  <p className="ad-drawer-hint">请求成功后，这里展示逐条 PublisherCommission 订单佣金明细。</p>
+                  <p className="ad-drawer-hint">请求成功后，这里展示逐条 {drawerRecord} 订单佣金明细。</p>
                 ) : sampleRecords.length === 0 ? (
                   <div>
                     <p className="ad-drawer-hint">
-                      {drawerResult?.hint || '该事件日期窗口内没有 PublisherCommission 明细记录。'}
+                      {drawerResult?.hint || `该事件日期窗口内没有 ${drawerRecord} 明细记录。`}
                     </p>
                     <p className="ad-drawer-hint">可在上方「查询窗口」把开始日期往前调后重新测试。</p>
                   </div>
@@ -531,26 +543,25 @@ export default function AdvertiserApi() {
                   <div className="ad-sample-wrap">
                     <table className="ad-sample-table">
                       <thead><tr>
-                        <th>commissionId</th><th>orderId</th><th>advertiserName</th>
-                        <th>eventDate</th><th>佣金金额 USD</th><th>original</th><th>items</th>
+                        {sampleColumns.map(k => <th key={k}>{k}</th>)}
                       </tr></thead>
                       <tbody>
                         {sampleRecords.map((r, i) => (
                           <tr key={i}>
-                            <td><code>{String(r.commissionId ?? '—')}</code></td>
-                            <td><code>{String(r.orderId ?? '—')}</code></td>
-                            <td>{String(r.advertiserName ?? '—')}</td>
-                            <td>{String(r.eventDate ?? '—')}</td>
-                            <td>{r.pubCommissionAmountUsd ?? r.pubCommissionAmountPubCurrency ?? '—'}</td>
-                            <td>{r.original === true ? '原始单' : r.original === false ? '修正单' : '—'}</td>
-                            <td>{Array.isArray(r.items) ? r.items.length : '—'}</td>
+                            {sampleColumns.map(k => {
+                              const v = r[k]
+                              const text = Array.isArray(v) ? `${v.length} 项`
+                                : k === 'original' ? (v === true ? '原始单' : v === false ? '修正单' : '—')
+                                  : String(v ?? '—')
+                              return <td key={k}><code>{text}</code></td>
+                            })}
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
                 )}
-                <p className="ad-drawer-hint">每条明细对应一个订单的一笔佣金（含原始单与修正单）；完整字段请查看下方响应原文。</p>
+                <p className="ad-drawer-hint">每条明细对应一条 {drawerRecord} 记录；完整字段请查看下方响应原文。</p>
               </section>
 
               <section className="ad-drawer-sec">
@@ -560,7 +571,7 @@ export default function AdvertiserApi() {
                   <span className="ad-drawer-sec-note">上游原文 · 可完整滚动查看</span>
                 </div>
                 {testDrawer.loading ? (
-                  <div className="ad-drawer-loading">正在请求 CJ 接口，请稍候…</div>
+                  <div className="ad-drawer-loading">正在请求 {drawerTpl?.name || '上游'} 接口，请稍候…</div>
                 ) : (
                   <pre className="ad-response">{pretty(drawerResult?.response_text)}</pre>
                 )}
@@ -589,7 +600,7 @@ export default function AdvertiserApi() {
             <div className="ad-form-grid">
               <label>广告主 *
                 <input value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
-                       placeholder="例如：CJ 主账号" />
+                       placeholder="例如：广告主主账号" />
               </label>
               <label>模板
                 <select value={form.template_code} onChange={e => setForm(f => ({ ...f, template_code: e.target.value }))}>
@@ -617,7 +628,7 @@ export default function AdvertiserApi() {
               ) : (
                 <label>{tokenLabel(form.template_code)} *
                   <input type="password" value={form.token} onChange={e => setForm(f => ({ ...f, token: e.target.value }))}
-                         placeholder="Bearer 后面的个人访问令牌" autoComplete="off" />
+                         placeholder="API Token / 访问令牌" autoComplete="off" />
                 </label>
               )}
               {hasField(form.template_code, 'cid') && (
@@ -652,7 +663,7 @@ export default function AdvertiserApi() {
             <div className="ad-form-grid">
               <label>广告主 *
                 <input value={editForm.name} onChange={e => setEditForm(f => ({ ...f, name: e.target.value }))}
-                       placeholder="例如：CJ 主账号" />
+                       placeholder="例如：广告主主账号" />
               </label>
               {hasField(connections.find(c => c.id === editingId)?.template_code || '', 'cid') && (
                 <label>{cidField(connections.find(c => c.id === editingId)?.template_code || '')?.label || '发布者 CID'}{cidRequired(connections.find(c => c.id === editingId)?.template_code || '') ? ' *' : '（可选）'}

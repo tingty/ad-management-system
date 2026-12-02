@@ -2,6 +2,32 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.159 广告主 API：修复测试接口 500 与测试抽屉 CJ 文案串台
+**发布日期**：2026-12-02 15:30
+**变更类型**：新增、修复、优化
+**涉及模块**：广告主 API、测试连接后端、响应契约、测试详情抽屉前端、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：修复创建 Rakuten API 对接后「测试接口 500、抽屉所有字段显示「—」」的问题。排查确认根因有两层：一是运行中的后端为旧版 V4.142（仅 CJ/Awin 模板、无 oauthcc 凭据解析），与新版前端不一致；二是上游 REST 模板可能返回顶层数组，而 `ApiTestOut.response` 声明为 `Optional[dict]`，Pydantic 序列化直接抛 ValidationError → HTTP 500。本版放宽响应契约并加类型兜底，同时把测试抽屉里写死的 CJ 文案改为按模板动态展示，Rakuten/Awin/PartnerStack 不再显示 PublisherCommission / GraphQL / Bearer / CJ 延迟提示。
+**更新要点**
+- 【修复】`schemas.py` 的 `ApiTestOut.response` 由 `Optional[dict]` 放宽为 `Optional[Any]`，顶层数组不再触发 Pydantic 校验 500。
+- 【修复】`advertiser_api._test_envelope` 对非 dict/list 响应统一包一层 `{"value": ...}`；`_redact_record` 支持 dict/list/标量且顶层数组也执行脱敏，避免 token 残留在原始响应中。
+- 【修复】`test_connection` 的 `_env` 在所有返回路径按模板注入 `record_object` 与 `request_method`：Rakuten 失败时也显示 Transaction / GET，不再串成 CJ 的 PublisherCommission / POST。
+- 【优化】测试抽屉（`AdvertiserApi.tsx`）按「当前连接 → 模板」动态推导请求对象、对象描述、鉴权说明、方法标题、明细列名与加载文案；明细表改为从样例记录动态取列，不再写死 CJ 的 commissionId/orderId 等表头；保留 original 字段的「原始单/修正单」语义渲染。
+- 【新增】专项测试 `tests/test_advertiser_test_connection_v4159.py`：12 项覆盖 list 响应序列化、标量兜底、脱敏容器、模板元数据按失败路径注入、顶层数组端到端不 500、抽屉无硬编码 CJ 文案、前端类型放宽与抽屉结构契约。
+**本次优化与更改的功能 / 模块**
+- 【修复】Rakuten 对接测试从 500 变为正常返回失败原因或明细；无论上游返回 dict 还是数组，抽屉都能完整展示请求/响应。
+- 【优化】测试详情抽屉从「CJ 专用说明」升级为多模板通用说明，新增渠道接入时无需再改前端文案。
+**影响范围**
+- 后端：仅改 `backend/schemas.py`（响应字段类型）与 `backend/advertiser_api.py`（脱敏、信封、模板元数据注入）；不改协议层、模板定义、落库、调度与报表，既有 CJ 契约保持兼容。
+- 前端：仅改 `frontend/src/pages/AdvertiserApi.tsx` 抽屉文案与明细表、`frontend/src/api.ts` 类型；不改页面布局、共享组件与样式，UI 契约不受影响。
+- 安全：脱敏覆盖面扩大到顶层数组，token 更不易残留；凭据交换、费用与出片链路零改动。
+- 环境：本版代码需重启后端到 V4.159 才能加载新模板与类型契约；旧 V4.142 进程必须下线，否则新前端仍会串台。
+- 回滚：回退本版代码即可；无表结构变更、无数据迁移。
+**验证**
+- 专项：V4.159 12 passed；广告主 API 全套 259 passed（含历史 v4129 失败路径断言同步更新）。
+- 隔离库全量后端回归：全新 `DATABASE_URL` 下 Ran 905 / OK（2 skipped），比基线多 12 项即本次新增专项，无新增失败。
+- 前端：`npx tsc --noEmit` 通过；`npm run build` 生产构建通过（dist 生成正常）。
+- 发版：`prepare_release --sync` 重建发布数据后独立进程 `--check` 校验系统版本、CHANGELOG 与发布数据一致。
+
 ## V4.158 模仿创作视频：任务列表收敛为最新单条任务的唯一流程子模块
 **发布日期**：2026-12-02 15:11
 **变更类型**：新增、优化、修复

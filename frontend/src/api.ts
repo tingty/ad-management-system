@@ -1540,7 +1540,8 @@ export interface ApiTestResult {
   request_method: string
   request_body: Record<string, unknown>
   response_text: string
-  response: Record<string, unknown> | null
+  // V4.159：REST 模板（Rakuten / Awin）可能返回顶层数组，放宽承接类型
+  response: Record<string, unknown> | unknown[] | null
   tested_at: string
   // V4.129：实际拉取的 PublisherCommission 明细对象与条数
   record_object: string

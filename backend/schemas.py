@@ -960,7 +960,9 @@ class ApiTestOut(BaseModel):
     request_method: str = "POST"
     request_body: dict = {}
     response_text: str = ""
-    response: Optional[dict] = None
+    # V4.159：上游（Rakuten / Awin 等 REST 模板）可能返回顶层数组，
+    # 强制 dict 会让 Pydantic 序列化抛 ValidationError → HTTP 500。
+    response: Optional[Any] = None
     tested_at: str = ""
     # V4.129：实际拉取的订单佣金明细对象与条数
     record_object: str = ""
