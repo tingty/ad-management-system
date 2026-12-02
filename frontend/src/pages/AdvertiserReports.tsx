@@ -73,6 +73,7 @@ export default function AdvertiserReports() {
   const [applied, setApplied] = useState<ReportFilter>(() => ({
     date_from: initialWindow.from || undefined,
     date_to: initialWindow.to || undefined,
+    date_to_exclusive: initialWindow.toExclusive || undefined,
   }))
   const [kpi, setKpi] = useState<ReportKpi>(EMPTY_KPI)
   const [details, setDetails] = useState<ReportDetails>({
@@ -95,6 +96,7 @@ export default function AdvertiserReports() {
       connection_id: connectionId === '' ? undefined : Number(connectionId),
       date_from: timeWindow.from || undefined,
       date_to: timeWindow.to || undefined,
+      date_to_exclusive: timeWindow.toExclusive || undefined,
       ...(dimension && dimensionValue ? { [dimension]: dimensionValue } : {}),
       keyword: keyword || undefined,
     })

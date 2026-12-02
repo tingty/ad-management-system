@@ -42,6 +42,7 @@ SELECT
          THEN 1 ELSE 0 END                              AS is_void,
     MIN(f.event_date)                                   AS first_event_date,
     MAX(f.event_date)                                   AS last_event_date,
+    MIN(f.event_at_utc)                                 AS first_event_at_utc,
     MAX(f.updated_at)                                   AS last_updated_at
 FROM api_unified_fact f
 GROUP BY f.template_id, f.connection_id, f.order_id
@@ -228,6 +229,8 @@ PARTNERSTACK_FIELD_MAP_SEED = [
     ("company.name",              "fact.campaign_name",        "direct", "官方无活动名，同取合作项目名称"),
     ("source.key",                "fact.order_id",             "direct", "源对象键（transaction/lead/deal），作为订单合并键"),
     ("created_at",                "fact.event_date",           "epoch_ms_date", "Reward 创建时间（毫秒 epoch）→ 事件日期"),
+    # V4.162：精确业务时刻（技术列），仅供报表按北京精确月界过滤；event_date 保留日期展示口径。
+    ("created_at",                "fact.event_at_utc",         "epoch_ms_datetime", "Reward 创建时间（毫秒 epoch）→ UTC 精确时刻"),
     ("reward_status",             "fact.action_status",        "enum_map", "Commission 状态：hold/pending/approved/declined/paid"),
     ("source.type",               "fact.event_name",           "direct", "官方无事件名字段，用来源类型表示事件"),
     ("transaction.amount_usd",    "fact.sale_amount_usd",      "cents_decimal", "交易额（美元分）→ 美元"),
@@ -485,6 +488,64 @@ def _migrate_v4156_1(conn) -> str:
     return f"报表溯源列展示名新增 {labels_added} 行；历史事实行回填连接名 {backfilled} 行"
 
 
+def _migrate_v4162_1(conn) -> str:
+    """V4.162.1：精确业务时刻 event_at_utc（技术列）+ 订单视图 first_event_at_utc。
+
+    1) 物理列由 ensure_schema 的 create_all + ALTER 补齐；本迁移幂等补 PartnerStack
+       的 created_at → fact.event_at_utc 映射（其他渠道仍用 event_date 原口径）；
+    2) 更新持久化视图定义为带 first_event_at_utc 的新 SQL，并重建视图；
+    3) 从原始层 payload 回填历史事实行的 event_at_utc（按 source_record_id 关联），
+       毫秒 epoch 用 epoch_ms_datetime 同一口径；原始层缺失的行留 NULL，由完整补拉恢复。
+    """
+    added = 0
+    ps_code = "partnerstack"
+    try:
+        import advertiser_api
+        ps_code = next((t.get("code") for t in advertiser_api.PRESET_TEMPLATES
+                        if t.get("code") == "partnerstack"), ps_code)
+        exists = conn.execute(text("""SELECT 1 FROM api_field_map
+            WHERE template_id=:t AND source_path=:s AND target_field=:g AND version=1"""),
+            {"t": ps_code, "s": "created_at", "g": "fact.event_at_utc"}).first()
+        if not exists:
+            conn.execute(text("""INSERT INTO api_field_map
+                (template_id, source_path, target_field, transform, version, enabled, note)
+                VALUES (:t, :s, :g, :x, 1, 1, :n)"""),
+                {"t": ps_code, "s": "created_at", "g": "fact.event_at_utc",
+                 "x": "epoch_ms_datetime",
+                 "n": "Reward 创建时间（毫秒 epoch）→ UTC 精确时刻（报表月界过滤用）"})
+            added += 1
+    except Exception:
+        pass
+    conn.execute(text("""INSERT OR REPLACE INTO schema_view_def(name, sql, updated_at)
+        VALUES (:n, :s, CURRENT_TIMESTAMP)"""),
+        {"n": ORDER_VIEW_NAME, "s": ORDER_VIEW_SQL})
+    _sync_order_view(conn)
+    backfilled = 0
+    try:
+        rows = conn.execute(text("""SELECT f.id, s.payload_json
+            FROM api_unified_fact f JOIN api_source_record s ON s.id = f.source_record_id
+            WHERE f.event_at_utc IS NULL AND f.template_id = :t AND s.payload_json IS NOT NULL"""),
+            {"t": ps_code}).all()
+        import json as _json
+        import advertiser_ingest
+        for fid, payload in rows:
+            try:
+                data = _json.loads(payload) if isinstance(payload, str) else payload
+                ms = data.get("created_at") if isinstance(data, dict) else None
+                if ms is None:
+                    continue
+                dt = advertiser_ingest._convert(ms, "epoch_ms_datetime")
+                if dt is not None:
+                    conn.execute(text("UPDATE api_unified_fact SET event_at_utc=:d WHERE id=:i"),
+                                 {"d": dt, "i": fid})
+                    backfilled += 1
+            except (ValueError, TypeError, OverflowError):
+                continue
+    except Exception:
+        pass
+    return f"event_at_utc 映射新增 {added} 行；订单视图已重建；历史事实行回填 {backfilled} 行"
+
+
 def _current_order_view_sql(conn) -> str:
     """优先用库中持久化的视图定义（改名后已同步），否则用代码内默认定义。"""
     row = conn.execute(
@@ -611,6 +672,7 @@ MIGRATIONS = [
     ("V4.148.1", "imitate_creation_script", _migrate_v4148_1),
     ("V4.150.1", "advertiser_rakuten_field_map", _migrate_v4150_1),
     ("V4.156.1", "advertiser_report_trace_columns", _migrate_v4156_1),
+    ("V4.162.1", "advertiser_precise_event_time", _migrate_v4162_1),
 ]
 
 
@@ -756,10 +818,14 @@ def verify_schema() -> dict:
             "api_field_map", "api_field_label", "schema_migrations", "schema_view_def",
             "api_fetch_task", "api_fetch_run")),
         "view_ok": ORDER_VIEW_NAME in set(insp.get_view_names()) or ORDER_VIEW_NAME in tables,
-        "business_fields": len([c for c in fact_cols if c not in {
-            "id", "source_record_id", "external_id", "template_id", "connection_id",
-            "run_id", "original", "original_action_id", "created_at", "updated_at",
-            "connection_name", "template_name"}]),
+        "business_fields": len([
+            c for c in fact_cols
+            if c not in {
+                "id", "source_record_id", "external_id", "template_id", "connection_id",
+                "run_id", "original", "original_action_id", "created_at", "updated_at",
+                "connection_name", "template_name", "event_at_utc",
+            }
+        ]),
         "label_count": len(set(labels)),
         "map_count": int(map_count or 0),
         "versions": list(versions),

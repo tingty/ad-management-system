@@ -96,6 +96,9 @@ export interface ReportWindow {
   toDate: string
   from: string
   to: string
+  // V4.162：结束排他上界（北京次日 00:00 → UTC）。精确时刻渠道用它避免
+  // 23:59:59 之后的毫秒/微秒漏单；to 仍保留 inclusive，兼容旧渠道。
+  toExclusive: string
 }
 
 const BJ_SHIFT_MS = 8 * 60 * 60 * 1000
@@ -129,6 +132,7 @@ export function reportWindow(fromDate: string, toDate: string): ReportWindow {
     fromDate, toDate,
     from: utcIsoFromBeijing(fromDate, 0, 0, 0),
     to: utcIsoFromBeijing(toDate, 23, 59, 59),
+    toExclusive: toDate ? utcIsoFromBeijing(shiftBeijingDate(toDate, 1), 0, 0, 0) : '',
   }
 }
 
@@ -141,6 +145,7 @@ export function reportRange(key: ReportRangeKey, now: Date = new Date()): Report
       fromDate: p.date, toDate: p.date,
       from: utcIsoFromBeijing(p.date, 0, 0, 0),
       to: utcIsoFromBeijing(p.date, p.hour, 0, 0),
+      toExclusive: utcIsoFromBeijing(p.date, p.hour + 1, 0, 0),
     }
   }
   if (key === 'yesterday') {

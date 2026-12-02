@@ -84,6 +84,42 @@ def _boundary(value: Any, *, end: bool) -> Optional[str]:
     return dt.isoformat(sep=" ")
 
 
+def _exclusive_boundary(date_to: Any, date_to_exclusive: Any = None) -> Optional[str]:
+    """V4.162：精确时刻渠道的结束排他上界（UTC naive）。
+
+    前端显式传 ``date_to_exclusive``（北京次日 00:00）时直接用，避免 23:59:59
+    之后 1 秒内的毫秒/微秒精度漏单；未传时按旧 inclusive ``date_to`` +1 秒兜底，
+    兼容老调用方与纯日期入参。
+    """
+    explicit = _boundary(date_to_exclusive, end=False)
+    if explicit:
+        return explicit
+    raw = str(date_to or "").strip()
+    if not raw:
+        return None
+    if _date_only(raw):
+        dt = datetime.fromisoformat(raw + "T00:00:00+08:00") + timedelta(days=1)
+    else:
+        dt = datetime.fromisoformat(raw.replace(" ", "T").replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc) + timedelta(seconds=1)
+    return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
+
+
+def _beijing_date(value: Any) -> Optional[str]:
+    """naive UTC datetime → 北京日期 YYYY-MM-DD；空值返回 None。"""
+    if value is None:
+        return None
+    dt = value if isinstance(value, datetime) else None
+    if dt is None:
+        try:
+            dt = datetime.fromisoformat(str(value).replace("T", " "))
+        except (ValueError, TypeError):
+            return None
+    return (dt + timedelta(hours=8)).date().isoformat()
+
+
 def _owned_ids(db: Session, owner_id: int) -> list[int]:
     return list(db.execute(
         text("SELECT id FROM api_connection WHERE owner_id=:o"),
@@ -134,6 +170,7 @@ def field_labels(db: Session, scope: str = "fact") -> dict:
 # ---------------------------------------------------------------------------
 def _order_where(ids: list[int], *, connection_id: Optional[int] = None,
                  date_from: Optional[str] = None, date_to: Optional[str] = None,
+                 date_to_exclusive: Optional[str] = None,
                  advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
                  event_name: Optional[str] = None, action_status: Optional[str] = None,
                  keyword: Optional[str] = None, alias: str = "v") -> tuple[str, dict]:
@@ -141,6 +178,9 @@ def _order_where(ids: list[int], *, connection_id: Optional[int] = None,
 
     V4.140：维度与关键词筛选通过 EXISTS 回查事实表，使 KPI / 趋势 / 排行
     与明细共用同一过滤口径；日期按北京时间边界归一为 UTC 字符串后再比较。
+    V4.162：有精确业务时刻（PartnerStack created_at 毫秒 epoch）的订单按
+    ``first_event_at_utc`` 的北京精确月界过滤；无精确时刻的历史/其他渠道
+    继续按 ``first_event_date`` 原口径，避免臆造小时。
     """
     clauses = [f"{alias}.connection_id IN :ids"]
     params: dict[str, Any] = {"ids": ids or [-1]}
@@ -149,12 +189,21 @@ def _order_where(ids: list[int], *, connection_id: Optional[int] = None,
         params["cid"] = connection_id
     start = _boundary(date_from, end=False)
     finish = _boundary(date_to, end=True)
-    if start:
-        clauses.append(f"{alias}.first_event_date >= :df")
-        params["df"] = start
-    if finish:
-        clauses.append(f"{alias}.first_event_date <= :dt")
-        params["dt"] = finish
+    exclusive = _exclusive_boundary(date_to, date_to_exclusive)
+    if start or finish or exclusive:
+        precise = [f"{alias}.first_event_at_utc IS NOT NULL"]
+        legacy = [f"{alias}.first_event_at_utc IS NULL"]
+        if start:
+            precise.append(f"{alias}.first_event_at_utc >= :df")
+            legacy.append(f"{alias}.first_event_date >= :df")
+            params["df"] = start
+        if exclusive:
+            precise.append(f"{alias}.first_event_at_utc < :dtx")
+            params["dtx"] = exclusive
+        if finish:
+            legacy.append(f"{alias}.first_event_date <= :dt")
+            params["dt"] = finish
+        clauses.append("((" + " AND ".join(precise) + ") OR (" + " AND ".join(legacy) + "))")
 
     # 视图只聚合净额，维度字段从事实表回查；按订单关联，保持订单级口径不变。
     dim_clauses = []
@@ -177,6 +226,7 @@ def _order_where(ids: list[int], *, connection_id: Optional[int] = None,
 
 def kpi(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
         date_from: Optional[str] = None, date_to: Optional[str] = None,
+        date_to_exclusive: Optional[str] = None,
         advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
         event_name: Optional[str] = None, action_status: Optional[str] = None,
         keyword: Optional[str] = None) -> dict:
@@ -184,6 +234,7 @@ def kpi(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
     ids = _owned_ids(db, owner_id)
     where, params = _order_where(
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
         event_name=event_name, action_status=action_status, keyword=keyword)
     sql = text(f"""SELECT
@@ -214,28 +265,33 @@ def kpi(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
 
 def trend(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
           date_from: Optional[str] = None, date_to: Optional[str] = None,
+          date_to_exclusive: Optional[str] = None,
           dimension: Optional[str] = None, dimension_value: Optional[str] = None) -> dict:
     """按事件日期的销售 / 佣金趋势（订单最终口径），可叠加维度筛选。
 
     视图只存净额，维度筛选通过 EXISTS 子查询回查事实表，保持订单级口径不变。
+    V4.162：精确时刻渠道按 UTC 时刻 +8h 归到北京日期，其他渠道沿用 first_event_date。
     """
     ids = _owned_ids(db, owner_id)
     where, params = _order_where(
-        ids, connection_id=connection_id, date_from=date_from, date_to=date_to)
+        ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive)
     extra = ""
     if dimension in DIMENSIONS and dimension_value:
         extra = (f" AND EXISTS (SELECT 1 FROM api_unified_fact d "
                  f"WHERE d.template_id=v.template_id AND d.connection_id=v.connection_id "
                  f"AND d.order_id=v.order_id AND d.{dimension}=:dimval)")
         params["dimval"] = dimension_value
-    sql = text(f"""SELECT v.first_event_date AS event_date,
+    event_expr = ("CASE WHEN v.first_event_at_utc IS NOT NULL "
+                  "THEN date(v.first_event_at_utc, '+8 hours') ELSE v.first_event_date END")
+    sql = text(f"""SELECT {event_expr} AS event_date,
             ROUND(SUM(v.net_sale_usd), 6)       AS net_sale_usd,
             ROUND(SUM(v.net_commission_usd), 6) AS net_commission_usd,
             COUNT(*)                            AS order_count
         FROM v_api_order_final v
-        WHERE {where} AND v.first_event_date IS NOT NULL {extra}
-        GROUP BY v.first_event_date
-        ORDER BY v.first_event_date""").bindparams(
+        WHERE {where} AND ({event_expr}) IS NOT NULL {extra}
+        GROUP BY {event_expr}
+        ORDER BY {event_expr}""").bindparams(
         __import__("sqlalchemy").bindparam("ids", expanding=True))
     rows = db.execute(sql, params).mappings().all()
     points = [{
@@ -255,7 +311,8 @@ def trend(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
 
 def rankings(db: Session, owner_id: int, *, dimension: str = DEFAULT_DIMENSION,
              connection_id: Optional[int] = None, date_from: Optional[str] = None,
-             date_to: Optional[str] = None, limit: int = 20) -> dict:
+             date_to: Optional[str] = None, date_to_exclusive: Optional[str] = None,
+             limit: int = 20) -> dict:
     """维度排行：广告主 / 品牌 / 事件 / 订单状态的金额与订单数排行。
 
     维度值在事实表上；为避免重复计算修正单，先按 (模板,连接,订单) 取一条维度代表值
@@ -265,7 +322,8 @@ def rankings(db: Session, owner_id: int, *, dimension: str = DEFAULT_DIMENSION,
         dimension = DEFAULT_DIMENSION
     ids = _owned_ids(db, owner_id)
     where, params = _order_where(
-        ids, connection_id=connection_id, date_from=date_from, date_to=date_to)
+        ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive)
     params["lim"] = max(1, min(int(limit or 20), 100))
     # 维度代表值：每个订单取一个，避免原始单+修正单两行导致排行金额翻倍
     sql = text(f"""SELECT d.{dimension} AS name,
@@ -304,7 +362,7 @@ import re as _re
 
 # 明细只额外取这几个技术列（用于下钻 / 链接 / 权限），其余展示列全部从 api_field_label 配置推导，
 # 不在代码里硬编码业务列名——既保证表头配置驱动，也让 rename_column 审计不误报业务列。
-_DETAIL_TECH_COLUMNS = ["id", "template_id", "connection_id", "original"]
+_DETAIL_TECH_COLUMNS = ["id", "template_id", "connection_id", "original", "event_at_utc"]
 _IDENT_RE = _re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -318,6 +376,7 @@ def _detail_columns(db: Session) -> tuple[list[str], list[dict]]:
 
 def _detail_where(ids: list[int], *, connection_id: Optional[int] = None,
                   date_from: Optional[str] = None, date_to: Optional[str] = None,
+                  date_to_exclusive: Optional[str] = None,
                   advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
                   event_name: Optional[str] = None, action_status: Optional[str] = None,
                   keyword: Optional[str] = None) -> tuple[str, dict]:
@@ -325,6 +384,7 @@ def _detail_where(ids: list[int], *, connection_id: Optional[int] = None,
 
     V4.142：抽出后导出与页面筛选完全同源，避免两处各自拼 WHERE 造成"导出结果
     与所见不一致"。维度列来自固定白名单，关键词长度截断，均为参数绑定无拼接注入。
+    V4.162：精确时刻行按 event_at_utc 北京精确月界；其余行保留 event_date 原口径。
     """
     clauses = ["f.connection_id IN :ids"]
     params: dict[str, Any] = {"ids": ids or [-1]}
@@ -332,10 +392,21 @@ def _detail_where(ids: list[int], *, connection_id: Optional[int] = None,
         clauses.append("f.connection_id = :cid"); params["cid"] = connection_id
     start = _boundary(date_from, end=False)
     finish = _boundary(date_to, end=True)
-    if start:
-        clauses.append("f.event_date >= :df"); params["df"] = start
-    if finish:
-        clauses.append("f.event_date <= :dt"); params["dt"] = finish
+    exclusive = _exclusive_boundary(date_to, date_to_exclusive)
+    if start or finish or exclusive:
+        precise = ["f.event_at_utc IS NOT NULL"]
+        legacy = ["f.event_at_utc IS NULL"]
+        if start:
+            precise.append("f.event_at_utc >= :df")
+            legacy.append("f.event_date >= :df")
+            params["df"] = start
+        if exclusive:
+            precise.append("f.event_at_utc < :dtx")
+            params["dtx"] = exclusive
+        if finish:
+            legacy.append("f.event_date <= :dt")
+            params["dt"] = finish
+        clauses.append("((" + " AND ".join(precise) + ") OR (" + " AND ".join(legacy) + "))")
     for col, val in (("advertiser_name", advertiser_name), ("campaign_name", campaign_name),
                      ("event_name", event_name), ("action_status", action_status)):
         if val:
@@ -348,6 +419,7 @@ def _detail_where(ids: list[int], *, connection_id: Optional[int] = None,
 
 def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
             date_from: Optional[str] = None, date_to: Optional[str] = None,
+            date_to_exclusive: Optional[str] = None,
             advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
             event_name: Optional[str] = None, action_status: Optional[str] = None,
             keyword: Optional[str] = None, page: int = 1, page_size: int = 20) -> dict:
@@ -355,6 +427,7 @@ def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
     ids = _owned_ids(db, owner_id)
     where, params = _detail_where(
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
         event_name=event_name, action_status=action_status, keyword=keyword)
 
@@ -371,7 +444,9 @@ def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
     cols = ", ".join(f"f.{c}" for c in query_cols)
     rows = db.execute(
         text(f"SELECT {cols} FROM api_unified_fact f WHERE {where} "
-             f"ORDER BY f.event_date DESC, f.id DESC LIMIT :lim OFFSET :off").bindparams(
+             f"ORDER BY CASE WHEN f.event_at_utc IS NOT NULL "
+             f"THEN date(f.event_at_utc, '+8 hours') ELSE f.event_date END DESC, "
+             f"f.id DESC LIMIT :lim OFFSET :off").bindparams(
             __import__("sqlalchemy").bindparam("ids", expanding=True)),
         {**params, "lim": page_size, "off": offset},
     ).mappings().all()
@@ -379,12 +454,17 @@ def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
     def _row(r):
         out = {}
         for c in query_cols:
+            if c == "event_at_utc":
+                continue  # 技术列，不进前端行数据
             v = r[c]
             if isinstance(v, Decimal):
                 v = _num(v)
             elif isinstance(v, (datetime, date)):
                 v = _iso(v)
             out[c] = v
+        precise_day = _beijing_date(r["event_at_utc"])
+        if precise_day and "event_date" in out:
+            out["event_date"] = precise_day
         return out
 
     return {
@@ -513,6 +593,7 @@ def _csv_value(value: Any, col: dict) -> str:
 
 def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
                 date_from: Optional[str] = None, date_to: Optional[str] = None,
+                date_to_exclusive: Optional[str] = None,
                 advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
                 event_name: Optional[str] = None, action_status: Optional[str] = None,
                 keyword: Optional[str] = None) -> dict:
@@ -525,6 +606,7 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
     ids = _owned_ids(db, owner_id)
     where, params = _detail_where(
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
         event_name=event_name, action_status=action_status, keyword=keyword)
     total = int(db.execute(
@@ -538,14 +620,24 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
     limit = min(total, EXPORT_MAX_ROWS)
     rows = db.execute(
         text(f"SELECT {cols} FROM api_unified_fact f WHERE {where} "
-             f"ORDER BY f.event_date DESC, f.id DESC LIMIT :lim").bindparams(
+             f"ORDER BY CASE WHEN f.event_at_utc IS NOT NULL "
+             f"THEN date(f.event_at_utc, '+8 hours') ELSE f.event_date END DESC, "
+             f"f.id DESC LIMIT :lim").bindparams(
             __import__("sqlalchemy").bindparam("ids", expanding=True)),
         {**params, "lim": limit},
     ).mappings().all()
 
     header = [c["label"] for c in visible_cols]
-    key_by_col = {c["column_key"]: c for c in visible_cols}
-    data = [[_csv_value(r[c["column_key"]], c) for c in visible_cols] for r in rows]
+    data = []
+    for r in rows:
+        precise_day = _beijing_date(r["event_at_utc"])
+        cells = []
+        for c in visible_cols:
+            value = r[c["column_key"]]
+            if c["column_key"] == "event_date" and precise_day:
+                value = precise_day
+            cells.append(_csv_value(value, c))
+        data.append(cells)
     return {
         "header": header,
         "columns": visible_cols,

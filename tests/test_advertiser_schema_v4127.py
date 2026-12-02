@@ -36,6 +36,8 @@ TECH_COLS = {
     "run_id", "original", "original_action_id", "created_at", "updated_at",
     # V4.156：报表溯源元数据（连接名 / 模板名），归技术列，不计入 20 业务字段
     "connection_name", "template_name",
+    # V4.162：精确业务时刻（毫秒 epoch 渠道写入），技术列，不计入 20 业务字段
+    "event_at_utc",
 }
 BUSINESS_COLS = [
     "commission_id", "advertiser_name", "order_id", "event_date", "campaign_name",

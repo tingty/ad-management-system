@@ -493,6 +493,9 @@ class ApiUnifiedFact(Base):
     advertiser_name = Column(String(255), nullable=True)               # 2 广告主名称
     order_id = Column(String(128), nullable=True, index=True)          # 3 订单号 / 合并键
     event_date = Column(Date, nullable=True, index=True)               # 4 事件日期
+    # V4.162：精确业务时刻（技术列，非 20 业务字段）。仅毫秒 epoch 渠道（PartnerStack）
+    # 写入；其他渠道保持 NULL 并按 event_date 原口径，避免臆造小时。
+    event_at_utc = Column(DateTime, nullable=True, index=True)
     campaign_name = Column(String(255), nullable=True)                 # 5 品牌名 ← advertiserName
     action_status = Column(String(32), nullable=True)                  # 6 订单状态（官方小写枚举）
     event_name = Column(String(255), nullable=True)                    # 7 事件名 ← actionTrackerName

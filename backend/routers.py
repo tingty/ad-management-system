@@ -4587,6 +4587,7 @@ async def api_advertiser_report_dimensions(_: User = Depends(require_roles(*ROLE
 @router.get("/advertiser-data/reports/kpi")
 async def api_advertiser_report_kpi(connection_id: Optional[int] = None,
                                     date_from: Optional[str] = None, date_to: Optional[str] = None,
+                                    date_to_exclusive: Optional[str] = None,
                                     advertiser_name: Optional[str] = None,
                                     campaign_name: Optional[str] = None,
                                     event_name: Optional[str] = None,
@@ -4601,6 +4602,7 @@ async def api_advertiser_report_kpi(connection_id: Optional[int] = None,
     _ad_gate()
     return advertiser_reports.kpi(
         db, user.id, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
         event_name=event_name, action_status=action_status, keyword=keyword)
 
@@ -4608,6 +4610,7 @@ async def api_advertiser_report_kpi(connection_id: Optional[int] = None,
 @router.get("/advertiser-data/reports/trend")
 async def api_advertiser_report_trend(connection_id: Optional[int] = None,
                                       date_from: Optional[str] = None, date_to: Optional[str] = None,
+                                      date_to_exclusive: Optional[str] = None,
                                       dimension: Optional[str] = None, dimension_value: Optional[str] = None,
                                       db: Session = Depends(get_db),
                                       user: User = Depends(require_roles(*ROLES))):
@@ -4615,6 +4618,7 @@ async def api_advertiser_report_trend(connection_id: Optional[int] = None,
     _ad_gate()
     return advertiser_reports.trend(db, user.id, connection_id=connection_id,
                                     date_from=date_from, date_to=date_to,
+                                    date_to_exclusive=date_to_exclusive,
                                     dimension=dimension, dimension_value=dimension_value)
 
 
@@ -4622,18 +4626,21 @@ async def api_advertiser_report_trend(connection_id: Optional[int] = None,
 async def api_advertiser_report_rankings(dimension: str = advertiser_reports.DEFAULT_DIMENSION,
                                          connection_id: Optional[int] = None,
                                          date_from: Optional[str] = None, date_to: Optional[str] = None,
+                                         date_to_exclusive: Optional[str] = None,
                                          limit: int = 20, db: Session = Depends(get_db),
                                          user: User = Depends(require_roles(*ROLES))):
     """维度排行：广告主 / 品牌 / 事件 / 订单状态的金额与订单数排行。"""
     _ad_gate()
     return advertiser_reports.rankings(db, user.id, dimension=dimension,
                                        connection_id=connection_id, date_from=date_from,
-                                       date_to=date_to, limit=limit)
+                                       date_to=date_to, date_to_exclusive=date_to_exclusive,
+                                       limit=limit)
 
 
 @router.get("/advertiser-data/reports/details")
 async def api_advertiser_report_details(connection_id: Optional[int] = None,
                                         date_from: Optional[str] = None, date_to: Optional[str] = None,
+                                        date_to_exclusive: Optional[str] = None,
                                         advertiser_name: Optional[str] = None,
                                         campaign_name: Optional[str] = None,
                                         event_name: Optional[str] = None,
@@ -4646,6 +4653,7 @@ async def api_advertiser_report_details(connection_id: Optional[int] = None,
     _ad_gate()
     return advertiser_reports.details(
         db, user.id, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name, event_name=event_name,
         action_status=action_status, keyword=keyword, page=page, page_size=page_size)
 
@@ -4661,6 +4669,7 @@ async def api_advertiser_report_drilldown(fact_id: int, db: Session = Depends(ge
 @router.get("/advertiser-data/reports/export")
 async def api_advertiser_report_export(connection_id: Optional[int] = None,
                                        date_from: Optional[str] = None, date_to: Optional[str] = None,
+                                       date_to_exclusive: Optional[str] = None,
                                        advertiser_name: Optional[str] = None,
                                        campaign_name: Optional[str] = None,
                                        event_name: Optional[str] = None,
@@ -4676,6 +4685,7 @@ async def api_advertiser_report_export(connection_id: Optional[int] = None,
     _ad_gate()
     payload = advertiser_reports.export_rows(
         db, user.id, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
         event_name=event_name, action_status=action_status, keyword=keyword)
     note_parts = ["佣金明细导出（当前筛选，UTC 存储按北京时间展示）"]

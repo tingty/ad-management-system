@@ -181,16 +181,19 @@ console.log(JSON.stringify(out));
         data = json.loads(subprocess.check_output(["node", "-e", js], env=env, text=True))
         self.assertEqual(data["today"], {
             "fromDate": "2026-11-25", "toDate": "2026-11-25",
-            "from": "2026-11-24T16:00:00.000Z", "to": "2026-11-25T04:00:00.000Z"})
+            "from": "2026-11-24T16:00:00.000Z", "to": "2026-11-25T04:00:00.000Z",
+            "toExclusive": "2026-11-25T05:00:00.000Z"})
         self.assertEqual(data["yesterday"], {
             "fromDate": "2026-11-24", "toDate": "2026-11-24",
-            "from": "2026-11-23T16:00:00.000Z", "to": "2026-11-24T15:59:59.000Z"})
+            "from": "2026-11-23T16:00:00.000Z", "to": "2026-11-24T15:59:59.000Z",
+            "toExclusive": "2026-11-24T16:00:00.000Z"})
         self.assertEqual(data["last7"]["fromDate"], "2026-11-19")
         self.assertEqual(data["last7"]["toDate"], "2026-11-25")
         self.assertEqual(data["thisMonth"]["fromDate"], "2026-11-01")
         self.assertEqual(data["lastMonth"]["fromDate"], "2026-10-01")
         self.assertEqual(data["lastMonth"]["toDate"], "2026-10-31")
         self.assertEqual(data["lastMonth"]["to"], "2026-10-31T15:59:59.000Z")
+        self.assertEqual(data["lastMonth"]["toExclusive"], "2026-10-31T16:00:00.000Z")
 
 
 if __name__ == "__main__":
