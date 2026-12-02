@@ -1900,7 +1900,10 @@ export const imitateVideoApi = {
   confirmCreation: (jobId: string, feeAck: boolean) =>
     req<any>(`/api/imitate-video/jobs/${encodeURIComponent(jobId)}/confirm`,
       { method: 'POST', body: JSON.stringify({ fee_ack: feeAck }) }),
+  // V4.164/F02：后端 render 端点要求 body: dict，空 POST 会 422；前端补空 JSON 对象，
+  // 不带任何业务参数，确认闸门与幂等键仍由后端脚本快照决定。
   render: (jobId: string) =>
     req<{ status: string; job_id: string; stage: string; idempotent?: boolean }>(
-      `/api/imitate-video/jobs/${encodeURIComponent(jobId)}/render`, { method: 'POST' }),
+      `/api/imitate-video/jobs/${encodeURIComponent(jobId)}/render`,
+      { method: 'POST', body: JSON.stringify({}) }),
 }

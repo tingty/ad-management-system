@@ -13,6 +13,8 @@
  *         确认后经独立 render 端点打通真实付费出片。
  * V4.158：修复任务列表出现多条相同流程的问题——只展示最新一条任务的唯一流程子模块，
  *         不再对每条任务各渲染一份五阶段进度条与折叠面板。
+ * V4.164（F01–F03）：链接来源串行获取建任务；render 补空 JSON body；确认后出片失败
+ *         保留 creation_confirmed 状态并可「继续出片」，错误按真实闸门原因分类展示。
  *
  * 业务逻辑保持不变；本版只改 UI 结构与样式。
  */
@@ -158,11 +160,12 @@ export default function ImitateVideo() {
     brand: false, copy: false, sales: false, promotion: false,
   })
 
-  const load = useCallback(async () => {
+  // V4.164/F03：刷新列表默认清提示；出片失败后调用 load(true) 保留刚写入的真实错误。
+  const load = useCallback(async (preserveMsg = false) => {
     setLoading(true)
     try {
       setItems(await imitateVideoApi.tasks())
-      setMsg(null)
+      if (!preserveMsg) setMsg(null)
     } catch (e: any) {
       setMsg({ kind: 'err', text: e?.message || '任务列表加载失败' })
     } finally {
@@ -378,6 +381,39 @@ export default function ImitateVideo() {
     }
   }
 
+  /** V4.164/F03：按后端真实闸门原因分类，不把 422/合规阻断统一说成模型配置问题。 */
+  const renderErrorText = (e: any, confirmed = false): string => {
+    const raw = String(e?.message || '出片未启动').replace(/^请求失败 \d+: /, '')
+    const prefix = confirmed ? '脚本已确认，但' : ''
+    if (/model_not_ready|模型未就绪/.test(raw)) {
+      return `${prefix}视频模型未就绪：请在「系统设置 → 大模型配置」测试 video 用途后继续出片。`
+    }
+    if (/render_blocked|合规闸门|未通过证据校验|未通过文字预检|没有可出片镜头|尚未通过确认闸门/.test(raw)) {
+      return `${prefix}出片闸门未通过：${raw}。请修改脚本后重新确认。`
+    }
+    if (/不可出片|请先完成确认闸门/.test(raw)) {
+      return `${prefix}脚本状态已变化：${raw}。请刷新后重新确认。`
+    }
+    return `${prefix}出片未启动：${raw}。可点「继续出片」重试。`
+  }
+
+  /** V4.164/F03：确认已成功但 render 失败时只重试 render，不重复确认、不重复计费。 */
+  const renderOnly = async (t: ImitateTask) => {
+    setConfirmingId(t.job_id)
+    setMsg(null)
+    try {
+      const rr: any = await imitateVideoApi.render(t.job_id)
+      setMsg({ kind: 'ok', text: rr.idempotent
+        ? `命中幂等，沿用原出片任务 ${rr.job_id}。`
+        : '已授权出片，后台开始生成（沿用已确认版本，不重复计费）。' })
+    } catch (e: any) {
+      setMsg({ kind: 'err', text: renderErrorText(e, true) })
+    } finally {
+      setConfirmingId('')
+      await load(true)   // 保留刚写入的真实错误，load 默认会清消息
+    }
+  }
+
   /** V4.157：一次点击 = 确认闸门 + 授权出片（两段后端调用，闸门仍独立留痕）。 */
   const confirmAndRender = async (t: ImitateTask) => {
     setConfirmingId(t.job_id)
@@ -390,9 +426,9 @@ export default function ImitateVideo() {
           ? `命中幂等，沿用原出片任务 ${rr.job_id}。`
           : `已确认并授权出片（幂等键 ${r.idempotency_key || '—'}），后台开始逐镜生成，无需人工操作。` })
       } catch (e: any) {
-        setMsg({ kind: 'err', text: `脚本已确认，但出片未启动：${e?.message || '视频模型未就绪'}。请在「系统设置 → 大模型配置」测试 video 用途后重试出片。` })
+        setMsg({ kind: 'err', text: renderErrorText(e, true) })
       }
-      await load()
+      await load(true)
     } catch (e: any) {
       setMsg({ kind: 'err', text: e?.message || '确认失败' })
     } finally {
@@ -412,16 +448,19 @@ export default function ImitateVideo() {
   }
 
   // ---------------- 源视频 / 建任务 ----------------
-  const acquireUrl = async () => {
-    if (!url.trim()) { setMsg({ kind: 'err', text: '请填写视频直链' }); return }
+  // V4.164/F01：返回源视频对象供建任务串行复用；不再让 createJob 依赖 setSource 后的旧 state。
+  const acquireUrl = async (): Promise<ImitateSource | null> => {
+    if (!url.trim()) { setMsg({ kind: 'err', text: '请填写视频直链' }); return null }
     setAcquiring(true)
     setMsg(null)
     try {
       const s = await imitateVideoApi.fetchSource(url.trim(), taskName.trim())
       setSource(s)
       setMsg({ kind: 'ok', text: `源视频获取成功：${s.width || '?'}×${s.height || '?'} · ${s.duration_sec?.toFixed(1) || '?'}s · ${s.aspect_ratio || '画幅未知'} · ${s.has_audio ? '有音轨' : '无音轨'}` })
+      return s
     } catch (e: any) {
       setMsg({ kind: 'err', text: e?.message || '源视频获取失败' })
+      return null
     } finally {
       setAcquiring(false)
     }
@@ -448,18 +487,25 @@ export default function ImitateVideo() {
   }
 
   const createJob = async () => {
-    if (!source) { setMsg({ kind: 'err', text: '请先获取或上传源视频' }); return }
     if (!rightsAck) { setMsg({ kind: 'err', text: '请勾选权利声明' }); return }
     if (!targetSpecId) { setMsg({ kind: 'err', text: '请选择目标投放规格' }); return }
-    const spec = specs.find(s => s.spec_id === targetSpecId)
     setCreating(true)
     setMsg(null)
     try {
+      // V4.164/F01：链接来源在提交时串行执行「获取 → 校验 → 建任务 → 分析」，
+      // 直接使用返回值，避免 setSource 后仍读旧 state 导致 source 为空。
+      let jobSource = source
+      if (!jobSource && tab === 'url') {
+        jobSource = await acquireUrl()
+        if (!jobSource) return   // acquireUrl 已写入真实错误，不覆盖
+      }
+      if (!jobSource) { setMsg({ kind: 'err', text: '请先获取或上传源视频' }); return }
+      const spec = specs.find(s => s.spec_id === targetSpecId)
       const r = await imitateVideoApi.createJob({
-        file: source.file_path || source.file || '',
-        source: source.source || 'upload',
-        source_url: source.source_url || '',
-        name: taskName.trim() || source.name || '',
+        file: jobSource.file_path || jobSource.file || '',
+        source: jobSource.source || 'upload',
+        source_url: jobSource.source_url || '',
+        name: taskName.trim() || jobSource.name || '',
         rights_ack: rightsAck,
         options: {
           // V4.154：一次提交后自动串联「解析 → 分析脚本 → 创作脚本」，
@@ -570,7 +616,9 @@ export default function ImitateVideo() {
           </div>
 
           <UiActionRow>
-            <UiButton variant="primary" block disabled={!source || creating || acquiring}
+            {/* V4.164/F01：填了有效链接即可提交，获取在 createJob 内串行完成 */}
+            <UiButton variant="primary" block
+              disabled={(!source && !(tab === 'url' && !!url.trim())) || creating || acquiring}
               onClick={() => void createJob()}>
               {creating ? '提交中…' : '提交并自动解析'}
             </UiButton>
@@ -703,6 +751,17 @@ export default function ImitateVideo() {
                       <UiButton variant="primary" block disabled={!feeAck || !!confirmingId}
                         onClick={() => void confirmAndRender(t)}>
                         {confirmingId === t.job_id ? '确认中…' : '确认生成'}
+                      </UiButton>
+                    </UiStack>
+                  ) : null}
+
+                  {/* V4.164/F03：确认已成功但 render 失败时保留继续入口，不重新确认、不重复计费 */}
+                  {t.stage === 'creation_confirmed' ? (
+                    <UiStack gap="tight">
+                      <div className="ui-message">脚本已确认，但出片尚未启动；继续出片会沿用已确认版本，不会重复计费。</div>
+                      <UiButton variant="primary" block disabled={!!confirmingId}
+                        onClick={() => void renderOnly(t)}>
+                        {confirmingId === t.job_id ? '出片请求中…' : '继续出片'}
                       </UiButton>
                     </UiStack>
                   ) : null}
@@ -873,6 +932,19 @@ export default function ImitateVideo() {
                     <UiButton variant="primary" block disabled={!feeAck || !!confirmingId}
                       onClick={() => void confirmAndRender(creationTask)}>
                       {confirmingId ? '确认中…' : '确认生成'}
+                    </UiButton>
+                  </UiStack>
+                </UiPanel>
+              )}
+
+              {/* V4.164/F03：编辑面板同样保留确认后的继续出片入口 */}
+              {creationTask.stage === 'creation_confirmed' && (
+                <UiPanel title="继续出片" subtitle="脚本已确认，沿用同一幂等键重试 render，不会重复计费。">
+                  <UiStack>
+                    <div className="ui-message">若此前出片未启动，可继续；若供应商已受理，将命中幂等并返回原任务。</div>
+                    <UiButton variant="primary" block disabled={!!confirmingId}
+                      onClick={() => void renderOnly(creationTask)}>
+                      {confirmingId ? '出片请求中…' : '继续出片'}
                     </UiButton>
                   </UiStack>
                 </UiPanel>
