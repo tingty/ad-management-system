@@ -65,12 +65,10 @@ def build_render_snapshot(db: Session, job) -> dict:
     blocking = list(c7.get("blocking_issues") or [])
     if blocking:
         return {"status": "blocked", "reason": "创作脚本合规闸门未通过：" + "、".join(blocking[:5])}
-    # V4.169：产品简报完全可选。只有「用户主动提供了产品事实但不足」才拦截出片，
-    # 避免纯结构模仿（未填简报）被误拦；未填时如实标注为无产品证据的纯结构演绎。
-    brief_status = str(c7.get("product_brief_status") or "")
-    brief_declared = str(c7.get("product_brief_declared") or "")
-    if brief_status and brief_status != "ready" and brief_declared == "user_provided":
-        return {"status": "blocked", "reason": "已填写的产品简报信息不足，请补充产品或清空后按纯结构模仿出片"}
+    # V4.172/R06：产品简报完全可选——链接失败 / 无卖点 / 未填简报都不再拦截出片。
+    # 原片可见产品观察由 creation_context 补充（见 meta_json.creation_context），资料不足只作 warning。
+    # 出片硬门与确认闸门共用 validate_ready_to_render 口径：无镜头 / 无时长 / 结构非法 / 未确认，
+    # 这里由下方的精细化校验逐项给出具体原因（保留既有 reason 文案与单元测试夹具的兼容性）。
     fidelity = str(c2.get("fidelity") or "")
     if (c2.get("fidelity_rules") and
             validate_migration(script, fidelity)):

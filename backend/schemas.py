@@ -171,6 +171,8 @@ class LandingAnalysis(BaseModel):
     evidence_note: str = ""
     evidence_gate: str = "ok"               # ok / needs_input
     gate_status: str = "ok"                 # ok / needs_input（router 据此阻断）
+    # V4.172/R01：非成功原因的可读归因（error_type/reason/config_id/request_id），不含密钥或上游原文。
+    failure: dict = {}
     blocked_reasons: List[str] = []
     legacy_unverified: bool = False         # 旧数据无证据 ID，不自动补成已验证
     # V4.44 / N01：不可变证据快照与无效引用审计

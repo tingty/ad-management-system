@@ -23,6 +23,15 @@
  *         不再要求手动点按钮；手动按钮保留为重试兜底。
  * V4.171：「源视频预览与元数据」从新建卡片内移到右侧滑出抽屉（复用 ctd 抽屉样式）；
  *         权利声明改为默认确认、隐藏勾选框，仅以只读标记展示「已默认确认」，仍传 true 留痕。
+ * V4.172（提交一 · 产品输入可选）：
+ *   - N01/N02：后端 A7 增产品观察、统一创作上下文；前端产品资料全部可选；
+ *   - R01：链接失败显示结构化具体原因（error_type/reason），不再笼统报"未通过真实模型"；
+ *   - R02：URL 变更立即失效旧序号并 AbortController 取消在飞请求；写入前核对 URL 与编辑版本，
+ *         手工编辑字段不被自动结果覆盖；分析状态机 idle/running/succeeded/failed/skipped；
+ *         提交即冻结当前选择，随后返回的分析不写入已确认任务。
+ *   - R03：产品结果由长 JSON 截断改为结构化摘要 + 证据引用；原始快照仅存服务端。
+ *   - 界面简化第一批：新建卡片拆为「原视频 / 产品信息（可选）」两栏，任务名与参数移入
+ *         折叠设置摘要，主按钮统一「开始创作」（启动分析与策划，非立即付费渲染）。
  *
  * 业务逻辑保持不变；本版只改 UI 结构与样式。
  */
@@ -160,12 +169,29 @@ export default function ImitateVideo() {
   const [productImages, setProductImages] = useState<string[]>([])
   const [analyzingProduct, setAnalyzingProduct] = useState(false)
   const [creating, setCreating] = useState(false)
-  // V4.170：产品链接自动解析的去重 / 竞态状态（仅前端临时状态，用 ref 不触发重渲染）
-  const autoAnalyzedUrlRef = useRef('')      // 已自动解析过的 URL，避免同链接重复调用
-  const autoAnalyzeSeqRef = useRef(0)        // 竞态序号：仅接受最后一次输入的解析结果
-  const autoAnalyzeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // V4.172/R02：产品链接解析状态机（idle/running/succeeded/failed/skipped）+ 结构化摘要。
+  type AnalysisState = 'idle' | 'running' | 'succeeded' | 'failed' | 'skipped'
+  const [analysisState, setAnalysisState] = useState<AnalysisState>('idle')
+  const [analysisReason, setAnalysisReason] = useState('')       // R01：结构化具体原因
+  const [productSummary, setProductSummary] = useState<{
+    name: string; category: string; selling: string[]; source: string;
+  } | null>(null)
   const [autoAnalyzeHint, setAutoAnalyzeHint] = useState('')
+  // V4.172/R02：竞态控制——URL 变更立即 ++seq 并 abort 在飞请求；写入前核对 url + 编辑版本。
+  const analyzeSeqRef = useRef(0)
+  const analyzeAbortRef = useRef<AbortController | null>(null)
+  const analyzeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const analyzeUrlRef = useRef('')            // 本轮解析对应的 URL
+  const analyzedUrlRef = useRef('')           // 已成功解析过的 URL（去重）
+  const manualEditRef = useRef({              // 手工编辑过的字段不被自动结果覆盖
+    analysis: false, selling: false, audience: false,
+  })
+  const submitFrozenRef = useRef(false)       // 提交后冻结：随后返回的分析不写入已确认任务
   const fileRef = useRef<HTMLInputElement>(null)
+  // V4.172/界面简化：折叠设置、产品详情、手工一句话输入
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [productDetailOpen, setProductDetailOpen] = useState(false)
+  const [manualNote, setManualNote] = useState('')
 
   // 分析脚本区状态（V4.147）
   const [scriptTask, setScriptTask] = useState<ImitateTask | null>(null)
@@ -514,96 +540,143 @@ export default function ImitateVideo() {
     }
   }
 
-  // V4.169：产品简报完全可选。填了才冻结事实，没填则按纯结构模仿，不阻断建任务。
+  // V4.172/R03：产品简报完全可选。手工一句话与链接结果合并，标注来源；提交时冻结快照。
   const buildBrief = () => {
     const sellingPoints = productSelling.split(/[\n；;]+/).map(s => s.trim()).filter(Boolean)
+    // 手工一句话：作为原文留存；结构化字段优先用已填的自动/手工结果，未填时把一句话放进 product_analysis。
+    const note = manualNote.trim()
     const brief = {
       product_url: productUrl.trim(),
-      product_analysis: productAnalysis.trim(),
+      product_analysis: productAnalysis.trim() || note,
       selling_points: sellingPoints,
       audience: productAudience.trim(),
       conversion_goal: productGoal.trim(),
       images: productImages,
-      analysis_source: productAnalysis.trim() ? 'manual_or_landing' : '',
+      manual_note: note,
+      analysis_source: analysisState === 'succeeded' ? 'landing_analysis'
+        : note ? 'manual_note' : productAnalysis.trim() ? 'manual' : '',
+      analysis_state: analysisState,
     }
     return { brief }
   }
 
-  // V4.167/E01：复用既有落地页分析；回退 / Mock 结果不冒充产品事实。
-  // V4.170：拆出通用解析核心，供「输入后自动解析」与「手动按钮重试」共用。
-  //   - auto=true（自动）：失败只在折叠区内轻提示，不弹全局红字打断录入；同 URL 去重；竞态只认最后一次。
-  //   - auto=false（手动）：保留原全局提示行为，作为失败后的重试兜底。
+  // V4.172/R01：把后端归因 / 异常映射为短原因文案（error_type 决定措辞，绝不暴露密钥/上游原文）。
+  const reasonOf = (failure: any, fallback: string): string => {
+    const et = String(failure?.error_type || '')
+    const map: Record<string, string> = {
+      evidence_insufficient: '落地页证据不足（正文过少或含过期优惠）',
+      fetch_failed: '落地页抓取失败（网址不可达或被拦截）',
+      thin_content: '落地页正文过少，无法提取事实',
+      model_not_configured: '未配置可用的真实大模型',
+      auth: '模型鉴权失败（API Key / 地址有误）',
+      rate_limit: '模型额度限流',
+      timeout: '模型调用超时',
+      network: '无法连接模型服务',
+      upstream: '模型服务返回错误',
+      invalid_response: '模型返回内容不是有效 JSON',
+      parse_error: '模型返回内容不是有效 JSON',
+    }
+    return (failure?.reason && map[et]) ? `${map[et]}：${failure.reason}`
+      : (failure?.reason || map[et] || fallback)
+  }
+
+  // V4.172/R03：从分析结果抽结构化摘要（产品名/品类/≤2 卖点/来源），不展示长 JSON 与原文证据。
+  const summarizeProduct = (a: any) => ({
+    name: String(a?.brand || a?.type || '').slice(0, 80) || '（未识别名称）',
+    category: String(a?.industry || a?.type || '').slice(0, 80),
+    selling: (Array.isArray(a?.advantages) ? a.advantages : [])
+      .filter((x: any) => typeof x === 'string').slice(0, 2).map((x: string) => x.slice(0, 120)),
+    source: a?.source === 'llm' ? '真实模型分析' : '本地结果',
+  })
+
+  // V4.172/R02：通用解析核心。URL 变更立即 ++seq + abort 在飞请求；结果写入前核对 url/seq/编辑版本；
+  // 提交冻结后（submitFrozenRef）任何在飞结果都不回填。自动失败只作局部提示，原片主流程继续。
   const runProductAnalysis = async (rawUrl: string, auto: boolean) => {
-    const url = rawUrl.trim()
-    if (!url) {
+    const targetUrl = rawUrl.trim()
+    if (!targetUrl) {
       if (!auto) setMsg({ kind: 'err', text: '请先填写产品链接' })
       return
     }
-    const seq = ++autoAnalyzeSeqRef.current
+    // 新一轮：先取消旧请求、递增序号、记录本轮 URL。
+    if (analyzeAbortRef.current) { try { analyzeAbortRef.current.abort() } catch { /* noop */ } }
+    const controller = new AbortController()
+    analyzeAbortRef.current = controller
+    const seq = ++analyzeSeqRef.current
+    analyzeUrlRef.current = targetUrl
     setAnalyzingProduct(true)
-    if (auto) {
-      setAutoAnalyzeHint('正在自动解析产品链接…')
-    } else {
-      setMsg(null)
-    }
+    setAnalysisState('running')
+    setAnalysisReason('')
+    setAutoAnalyzeHint(auto ? '正在自动解析产品链接…' : '正在重新解析…')
+
     try {
-      const a: any = await api.landingAnalysis({ url })
-      if (seq !== autoAnalyzeSeqRef.current) return   // 已有更新的输入，丢弃旧结果
+      const a: any = await api.landingAnalysis({ url: targetUrl }, { signal: controller.signal })
+      // 竞态门：序号 / URL / 提交冻结 任一不满足即丢弃结果。
+      if (seq !== analyzeSeqRef.current || targetUrl !== productUrl.trim() || submitFrozenRef.current) return
       if (a?.source !== 'llm' || a?.model_info?.fallback) {
-        if (auto) {
-          setAutoAnalyzeHint('自动解析未通过真实模型（本地/Mock 结果不作产品事实）。可点「分析产品链接」重试，或直接粘贴已有产品分析。')
-        } else {
-          setMsg({ kind: 'err', text: '产品分析未通过真实模型（返回本地/Mock 结果），请填写已有产品分析文本' })
-        }
+        const reason = reasonOf(a?.failure, '产品分析未通过真实模型')
+        setAnalysisState('failed')
+        setAnalysisReason(reason)
+        setAutoAnalyzeHint(`未解析成功（${reason}）。将使用原视频产品继续，可重试或补充一句说明。`)
+        if (!auto) setMsg({ kind: 'err', text: reason })
         return
       }
-      setProductAnalysis(JSON.stringify(a, null, 2).slice(0, 6000))
-      if (!productAudience.trim() && a?.audience) setProductAudience(String(a.audience).slice(0, 300))
+      // 成功：结构化摘要 + 证据引用；手工编辑过的字段不被覆盖。
+      setProductSummary(summarizeProduct(a))
+      if (!manualEditRef.current.analysis) setProductAnalysis(JSON.stringify(a, null, 2).slice(0, 6000))
+      if (!manualEditRef.current.audience && a?.audience) setProductAudience(String(a.audience).slice(0, 300))
       const advantages = Array.isArray(a?.advantages) ? a.advantages : []
-      if (!productSelling.trim() && advantages.length) {
+      if (!manualEditRef.current.selling && advantages.length) {
         setProductSelling(advantages.filter((x: any) => typeof x === 'string').join('；'))
       }
-      if (auto) setAutoAnalyzeHint('已自动解析并填入产品事实摘要，请核对主推卖点后提交。')
-      else setMsg({ kind: 'ok', text: '产品分析完成：已填入事实摘要，请核对主推卖点后提交' })
+      analyzedUrlRef.current = targetUrl
+      setAnalysisState('succeeded')
+      setAutoAnalyzeHint('已解析：显示产品摘要，完整字段可在「查看/调整」中修改。')
+      if (!auto) setMsg({ kind: 'ok', text: '产品分析完成，已填入结构化摘要' })
     } catch (e: any) {
-      if (seq !== autoAnalyzeSeqRef.current) return
-      const text = e?.message || '产品链接分析失败'
-      if (auto) setAutoAnalyzeHint(`自动解析失败：${text}。可点「分析产品链接」重试，或直接粘贴已有产品分析。`)
-      else setMsg({ kind: 'err', text })
+      if (seq !== analyzeSeqRef.current || submitFrozenRef.current) return
+      if (e?.name === 'AbortError') return   // 主动取消不是失败
+      const failure = e?.detail || {}
+      const reason = reasonOf(failure, e?.message || '产品链接分析失败')
+      setAnalysisState('failed')
+      setAnalysisReason(reason)
+      setAutoAnalyzeHint(`未解析成功（${reason}）。将使用原视频产品继续，可重试或补充一句说明。`)
+      if (!auto) setMsg({ kind: 'err', text: reason })
     } finally {
-      if (seq === autoAnalyzeSeqRef.current) setAnalyzingProduct(false)
+      if (seq === analyzeSeqRef.current) setAnalyzingProduct(false)
     }
   }
 
   // 手动按钮：显式重试，忽略去重（用户主动要求重新解析）。
   const analyzeProduct = () => {
-    autoAnalyzedUrlRef.current = productUrl.trim()
-    if (autoAnalyzeTimerRef.current) { clearTimeout(autoAnalyzeTimerRef.current); autoAnalyzeTimerRef.current = null }
+    analyzedUrlRef.current = ''
+    if (analyzeTimerRef.current) { clearTimeout(analyzeTimerRef.current); analyzeTimerRef.current = null }
     void runProductAnalysis(productUrl, false)
   }
 
-  // V4.170：输入产品链接后自动解析。用 useEffect + 防抖实现，不依赖原生 onBlur。
-  //   触发条件：URL 形如 http(s)://...（含或一个点/端口/localhost，宽松判断），避免边输入边请求；
-  //   去重：同一 URL 只自动解析一次（手动重试由按钮负责）；
-  //   不覆盖：若用户已手填了产品分析文本，自动结果不再改写（尊重人工事实）。
+  // V4.172/R02：URL 变更立即失效旧序号 + abort + 清理旧字段；稳定后 700ms 自动解析。
   useEffect(() => {
     const url = productUrl.trim()
     const looksLikeUrl = /^https?:\/\/[^\s]+$/i.test(url) && url.length >= 12
     if (!looksLikeUrl) {
-      if (autoAnalyzeTimerRef.current) { clearTimeout(autoAnalyzeTimerRef.current); autoAnalyzeTimerRef.current = null }
-      autoAnalyzedUrlRef.current = ''   // 链接被清空/改写时重置去重，便于重新填入后再次自动解析
+      // 立即失效在飞请求（不等 700ms），清空则不解析。
+      if (analyzeTimerRef.current) { clearTimeout(analyzeTimerRef.current); analyzeTimerRef.current = null }
+      if (analyzeAbortRef.current) { try { analyzeAbortRef.current.abort() } catch { /* noop */ } }
+      analyzeSeqRef.current += 1
+      analyzedUrlRef.current = ''
+      setProductSummary(null)
+      setAnalysisState('idle')
+      setAnalysisReason('')
       setAutoAnalyzeHint('')
       return
     }
-    if (autoAnalyzedUrlRef.current === url) return   // 同链接已自动解析过，避免重复调用
-    if (autoAnalyzeTimerRef.current) clearTimeout(autoAnalyzeTimerRef.current)
-    autoAnalyzeTimerRef.current = setTimeout(() => {
-      autoAnalyzeTimerRef.current = null
-      autoAnalyzedUrlRef.current = url
+    if (analyzedUrlRef.current === url) return   // 同链接已成功解析，避免重复调用
+    if (analyzeTimerRef.current) clearTimeout(analyzeTimerRef.current)
+    analyzeTimerRef.current = setTimeout(() => {
+      analyzeTimerRef.current = null
       void runProductAnalysis(url, true)
     }, 700)
     return () => {
-      if (autoAnalyzeTimerRef.current) { clearTimeout(autoAnalyzeTimerRef.current); autoAnalyzeTimerRef.current = null }
+      if (analyzeTimerRef.current) { clearTimeout(analyzeTimerRef.current); analyzeTimerRef.current = null }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [productUrl])
@@ -622,6 +695,11 @@ export default function ImitateVideo() {
   const createJob = async () => {
     if (!rightsAck) { setMsg({ kind: 'err', text: '请勾选权利声明' }); return }
     if (!targetSpecId) { setMsg({ kind: 'err', text: '请选择目标投放规格' }); return }
+    // V4.172/R02：提交即冻结——取消在飞解析、递增序号，随后返回的结果不写入本次任务。
+    submitFrozenRef.current = true
+    if (analyzeTimerRef.current) { clearTimeout(analyzeTimerRef.current); analyzeTimerRef.current = null }
+    if (analyzeAbortRef.current) { try { analyzeAbortRef.current.abort() } catch { /* noop */ } }
+    analyzeSeqRef.current += 1
     const { brief } = buildBrief()
     setCreating(true)
     setMsg(null)
@@ -631,9 +709,9 @@ export default function ImitateVideo() {
       let jobSource = source
       if (!jobSource && tab === 'url') {
         jobSource = await acquireUrl()
-        if (!jobSource) return   // acquireUrl 已写入真实错误，不覆盖
+        if (!jobSource) { submitFrozenRef.current = false; return }   // acquireUrl 已写入真实错误，不覆盖
       }
-      if (!jobSource) { setMsg({ kind: 'err', text: '请先获取或上传源视频' }); return }
+      if (!jobSource) { submitFrozenRef.current = false; setMsg({ kind: 'err', text: '请先获取或上传源视频' }); return }
       const spec = specs.find(s => s.spec_id === targetSpecId)
       const r = await imitateVideoApi.createJob({
         file: jobSource.file_path || jobSource.file || '',
@@ -660,6 +738,12 @@ export default function ImitateVideo() {
       setSource(null)
       setSourceDrawerOpen(false)
       setTaskName(''); setUrl(''); setRightsAck(true)   // V4.171：默认授权，提交后恢复默认态
+      // V4.172/U08：成功即清空新建区并复位分析状态，冻结保留（本次任务快照已提交）。
+      setProductUrl(''); setProductAnalysis(''); setProductSelling(''); setProductAudience('')
+      setProductGoal(''); setProductImages([]); setCreativeDirection(''); setManualNote('')
+      setProductSummary(null); setAnalysisState('idle'); setAnalysisReason(''); setAutoAnalyzeHint('')
+      setProductDetailOpen(false)
+      manualEditRef.current = { analysis: false, selling: false, audience: false }
       if (fileRef.current) fileRef.current.value = ''
       await load()
       // 提交即自动进入分析阶段：模型未就绪时后端返回 422，任务停在源视频阶段并保留原因。
@@ -674,6 +758,7 @@ export default function ImitateVideo() {
         await load()
       }
     } catch (e: any) {
+      submitFrozenRef.current = false   // 建单失败：解冻，用户输入与解析能力都保留
       setMsg({ kind: 'err', text: e?.message || '创建任务失败' })
     } finally {
       setCreating(false)
@@ -709,142 +794,178 @@ export default function ImitateVideo() {
     <div className="ui-page">
       {msg && <div className={`ui-message ${msg.kind === 'err' ? 'err' : 'ok'}`}>{msg.text}</div>}
 
-      {/* ---- 新建任务：从上到下的单列表单 ---- */}
-      <UiCard title="新建任务 · 源视频" subtitle="链接或上传专业投放视频，系统学习其创作结构后重新演绎。">
-        <div className="ui-form">
-          {/* V4.157 / 需求1：参考来源改为单选按钮（视频链接默认选中）；字段两两成组。 */}
-          <div className="ui-form-grid">
-            <UiFormRow label="参考来源">
-              <UiRadioRow name="iv-source" value={tab}
-                options={[{ value: 'url', label: '视频链接' }, { value: 'upload', label: '本地上传' }]}
-                onChange={v => switchTab(v as Tab)} />
-            </UiFormRow>
-
-            <UiFormRow label="任务名称" htmlFor="iv-task-name">
-              <UiInput id="iv-task-name" value={taskName} onChange={e => setTaskName(e.target.value)}
-                placeholder="可选，默认取源视频名" />
-            </UiFormRow>
-          </div>
-
-          {tab === 'url' ? (
-            <UiFormRow label="视频直链" hint="粘贴带文字的分享内容会自动截取其中的 http/https 链接；仅支持直链，文件不超过 200MB。">
-              <UiInput placeholder="粘贴视频直链或分享文本（自动识别链接）" value={url} onChange={e => onUrlChange(e.target.value)} />
-            </UiFormRow>
-          ) : (
-            <UiFormRow label="本地视频" hint="支持 MP4 / MOV / WEBM / M4V，文件不超过 200MB；上传后即可提交。">
-              <UiInput ref={fileRef} type="file" className="ui-file"
-                accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.m4v"
-                onChange={e => { const f = e.target.files?.[0]; if (f) void uploadFile(f) }} />
-            </UiFormRow>
-          )}
-
-          <div className="ui-form-grid">
-            <UiFormRow label="媒体平台" htmlFor="iv-target-spec">
-              <UiSelect id="iv-target-spec" value={targetSpecId} onChange={e => setTargetSpecId(e.target.value)}>
-                <option value="">请选择平台 + 版位</option>
-                {specs.map(s => (
-                  <option key={s.spec_id} value={s.spec_id}>{specLabel(s)}</option>
-                ))}
-              </UiSelect>
-            </UiFormRow>
-
-            <UiFormRow label="类型" htmlFor="iv-fidelity">
-              <UiSelect id="iv-fidelity" value={structureFidelity} onChange={e => setStructureFidelity(e.target.value)}>
-                <option value="high">高（逐镜保留）</option>
-                <option value="medium">中（保留钩子/CTA）</option>
-                <option value="low">低（仅叙事骨架）</option>
-              </UiSelect>
-            </UiFormRow>
-
-            <UiFormRow label="语言" htmlFor="iv-language">
-              <UiSelect id="iv-language" value={language} onChange={e => setLanguage(e.target.value)}>
-                <option value="">跟随原片</option>
-                <option value="en">英文</option>
-                <option value="zh">中文</option>
-              </UiSelect>
-            </UiFormRow>
-          </div>
-
-          {/* V4.169：产品简报改为选填；不填也能提交并自动分析，仅影响新产品事实准确度。 */}
-          <details className="ui-script-details" id="iv-product-brief">
-            <summary>推广产品与创作要求（选填 · 填写可提高产品准确度）</summary>
-            <div className="ui-form">
-              <div className="ui-field-hint">
-                不填写也能提交并自动分析原片：系统会按纯结构模仿创作，如实标注「无产品事实来源」。
-                填写产品链接/卖点后，新视频的功能、价格与承诺只取自简报，不会迁移原片商业信息。
-              </div>
-              <UiFormRow label="产品链接" htmlFor="iv-product-url"
-                hint="选填。粘贴落地页链接后自动解析并填入事实摘要，无需点按钮；如未通过真实模型，可点下方按钮重试。本地/Mock 结果不会被当作产品事实。">
-                <UiInput id="iv-product-url" value={productUrl}
-                  onChange={e => setProductUrl(e.target.value)} placeholder="https://…" />
-              </UiFormRow>
-              {autoAnalyzeHint && (
-                <div className={`ui-message ${/失败|未通过/.test(autoAnalyzeHint) ? 'err' : 'ok'}`}>
-                  {autoAnalyzeHint}
-                </div>
-              )}
-              <UiActionRow>
-                <UiButton block disabled={!productUrl.trim() || analyzingProduct}
-                  onClick={() => analyzeProduct()}>
-                  {analyzingProduct ? '分析中…' : '重新解析产品链接'}
-                </UiButton>
-              </UiActionRow>
-              <UiFormRow label="已有产品分析 / 事实摘要" htmlFor="iv-product-analysis"
-                hint="可粘贴已有产品分析 JSON 或文字。产品功能、外观、价格与承诺只从这里取，不从原片迁移。">
-                <UiTextarea id="iv-product-analysis" rows={4} value={productAnalysis}
-                  onChange={e => setProductAnalysis(e.target.value)}
-                  placeholder="可点击上方按钮自动填入，也可直接粘贴" />
-              </UiFormRow>
-              <UiFormRow label="主推卖点" htmlFor="iv-product-selling"
-                hint="选填。一行一个，可用分号分隔；填写后新视频只使用这些已确认卖点。">
-                <UiTextarea id="iv-product-selling" rows={3} value={productSelling}
-                  onChange={e => setProductSelling(e.target.value)}
-                  placeholder="例如：可折叠收纳；无需外接电源" />
-              </UiFormRow>
-              <div className="ui-form-grid">
-                <UiFormRow label="目标人群" htmlFor="iv-product-audience">
-                  <UiInput id="iv-product-audience" value={productAudience}
-                    onChange={e => setProductAudience(e.target.value)} placeholder="选填" />
+      {/* ---- V4.172/界面简化：新建任务拆为「原视频 / 产品信息（可选）」两栏 ---- */}
+      <UiCard title="新建任务" subtitle="提供原视频即可开始创作；产品信息可选，用于指定新产品。">
+        <div className="ui-imv-create">
+          <div className="ui-imv-create-grid">
+            {/* 左栏：原视频（唯一必需输入） */}
+            <section className="ui-imv-pane" aria-label="原视频">
+              <h3 className="ui-imv-pane-title">原视频 <span className="ui-imv-required">必需</span></h3>
+              <div className="ui-form">
+                <UiFormRow label="参考来源">
+                  <UiRadioRow name="iv-source" value={tab}
+                    options={[{ value: 'url', label: '视频链接' }, { value: 'upload', label: '本地上传' }]}
+                    onChange={v => switchTab(v as Tab)} />
                 </UiFormRow>
-                <UiFormRow label="转化目标" htmlFor="iv-product-goal">
-                  <UiInput id="iv-product-goal" value={productGoal}
-                    onChange={e => setProductGoal(e.target.value)} placeholder="选填，例：安装 / 注册 / 加购" />
-                </UiFormRow>
-              </div>
-              <UiFormRow label="自由创作要求" htmlFor="iv-direction">
-                <UiTextarea id="iv-direction" rows={3} value={creativeDirection}
-                  onChange={e => setCreativeDirection(e.target.value)}
-                  placeholder="例如：减少夸张运镜，强调真实使用场景" />
-              </UiFormRow>
-              <UiFormRow label="产品图 / 应用截图（可选）"
-                hint="上传到既有素材存储，仅作为创作参考；不会自动上屏成文字或 logo。">
-                <UiInput type="file" className="ui-file" accept="image/*"
-                  onChange={e => { const f = e.target.files?.[0]; if (f) void uploadProductImage(f) }} />
-                {productImages.length > 0 && (
-                  <div className="ui-field-hint">已上传 {productImages.length} 张参考图，随任务简报留痕。</div>
+                {tab === 'url' ? (
+                  <UiFormRow label="视频直链" hint="粘贴分享文本会自动截取 http/https 链接；仅支持直链，≤200MB。">
+                    <UiInput placeholder="粘贴视频直链或分享文本" value={url} onChange={e => onUrlChange(e.target.value)} />
+                  </UiFormRow>
+                ) : (
+                  <UiFormRow label="本地视频" hint="支持 MP4 / MOV / WEBM / M4V，≤200MB；支持点击选择与拖入。">
+                    <UiInput ref={fileRef} type="file" className="ui-file"
+                      accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.m4v"
+                      onChange={e => { const f = e.target.files?.[0]; if (f) void uploadFile(f) }} />
+                  </UiFormRow>
                 )}
-              </UiFormRow>
-            </div>
-          </details>
+                {acquiring && <div className="ui-field-hint">正在获取/上传源视频…</div>}
+                {source && (
+                  <UiActionRow>
+                    <UiButton block onClick={() => setSourceDrawerOpen(true)}>
+                      查看源视频预览与元数据（{source.name || sourceLabel(source.source)}{source.duration_sec ? ` · ${source.duration_sec.toFixed(1)}s` : ''}）
+                    </UiButton>
+                  </UiActionRow>
+                )}
+              </div>
+            </section>
+
+            {/* 右栏：产品信息（始终可选） */}
+            <section className="ui-imv-pane" aria-label="产品信息">
+              <h3 className="ui-imv-pane-title">产品信息 <span className="ui-imv-optional">可选</span></h3>
+              <div className="ui-form">
+                <div className="ui-field-hint">
+                  不填则根据原视频中的产品创作；填写后可指定新产品。自动生成可能产生模型 token 费用。
+                </div>
+                <UiFormRow label="产品链接" htmlFor="iv-product-url">
+                  <UiInput id="iv-product-url" value={productUrl}
+                    onChange={e => { manualEditRef.current.analysis = false; setProductUrl(e.target.value) }}
+                    placeholder="https://…（粘贴后自动解析）" />
+                </UiFormRow>
+                {/* R01/R02：局部状态提示——分析中 / 成功摘要 / 失败具体原因，均不阻断主流程 */}
+                {analysisState === 'running' && <div className="ui-field-hint">{autoAnalyzeHint}</div>}
+                {analysisState === 'failed' && (
+                  <div className="ui-field-hint ui-imv-hint-warn">{autoAnalyzeHint}</div>
+                )}
+                {analysisState === 'succeeded' && productSummary && (
+                  <div className="ui-imv-summary">
+                    <div><b>{productSummary.name}</b>{productSummary.category ? ` · ${productSummary.category}` : ''}</div>
+                    {productSummary.selling.length > 0 && <div>主推：{productSummary.selling.join('；')}</div>}
+                    <div className="ui-field-hint">来源：{productSummary.source}</div>
+                    <UiActionRow inline>
+                      <UiButton onClick={() => setProductDetailOpen(v => !v)}>
+                        {productDetailOpen ? '收起详情' : '查看/调整'}
+                      </UiButton>
+                      <UiButton disabled={!productUrl.trim() || analyzingProduct} onClick={() => analyzeProduct()}>
+                        {analyzingProduct ? '解析中…' : '重新解析'}
+                      </UiButton>
+                    </UiActionRow>
+                  </div>
+                )}
+                {/* U06：没有链接？一句话补充。U07：完整字段按需展开。 */}
+                <details className="ui-script-details" id="iv-product-brief" open={productDetailOpen}>
+                  <summary>手工补充一句话 / 查看调整完整字段</summary>
+                  <div className="ui-form">
+                    <UiFormRow label="一句话说明" htmlFor="iv-manual-note"
+                      hint="例如：推广便携咖啡机，强调出差时方便收纳，面向经常旅行的人群。">
+                      <UiTextarea id="iv-manual-note" rows={2} value={manualNote}
+                        onChange={e => setManualNote(e.target.value)}
+                        placeholder="用一句话描述产品、卖点与人群，系统自动整理为内部结构" />
+                    </UiFormRow>
+                    {autoAnalyzeHint && analysisState === 'failed' && (
+                      <div className="ui-field-hint ui-imv-hint-warn">{autoAnalyzeHint}</div>
+                    )}
+                    <UiFormRow label="已有产品分析 / 事实摘要" htmlFor="iv-product-analysis"
+                      hint="可粘贴已有产品分析 JSON 或文字；来源与链接结果分开标注。">
+                      <UiTextarea id="iv-product-analysis" rows={4} value={productAnalysis}
+                        onChange={e => { manualEditRef.current.analysis = true; setProductAnalysis(e.target.value) }}
+                        placeholder="自动结果或手工粘贴" />
+                    </UiFormRow>
+                    <UiFormRow label="主推卖点" htmlFor="iv-product-selling">
+                      <UiTextarea id="iv-product-selling" rows={3} value={productSelling}
+                        onChange={e => { manualEditRef.current.selling = true; setProductSelling(e.target.value) }}
+                        placeholder="一行一个，可用分号分隔" />
+                    </UiFormRow>
+                    <div className="ui-form-grid">
+                      <UiFormRow label="目标人群" htmlFor="iv-product-audience">
+                        <UiInput id="iv-product-audience" value={productAudience}
+                          onChange={e => { manualEditRef.current.audience = true; setProductAudience(e.target.value) }} placeholder="选填" />
+                      </UiFormRow>
+                      <UiFormRow label="转化目标" htmlFor="iv-product-goal">
+                        <UiInput id="iv-product-goal" value={productGoal}
+                          onChange={e => setProductGoal(e.target.value)} placeholder="选填，例：安装 / 注册" />
+                      </UiFormRow>
+                    </div>
+                    <UiFormRow label="自由创作要求" htmlFor="iv-direction">
+                      <UiTextarea id="iv-direction" rows={2} value={creativeDirection}
+                        onChange={e => setCreativeDirection(e.target.value)}
+                        placeholder="例如：减少夸张运镜，强调真实使用场景" />
+                    </UiFormRow>
+                    <UiFormRow label="产品图（可选，已保存参考但未参与视觉约束）">
+                      <UiInput type="file" className="ui-file" accept="image/*"
+                        onChange={e => { const f = e.target.files?.[0]; if (f) void uploadProductImage(f) }} />
+                      {productImages.length > 0 && (
+                        <div className="ui-field-hint">已上传 {productImages.length} 张参考图，仅留痕、不锁定外观。</div>
+                      )}
+                    </UiFormRow>
+                  </div>
+                </details>
+              </div>
+            </section>
+          </div>
+
+          {/* U03：设置摘要（实际生效值）+ 按需展开；任务名自动生成移入此处。 */}
+          <div className="ui-imv-settings">
+            <UiActionRow>
+              <UiButton block onClick={() => setSettingsOpen(v => !v)}>
+                {settingsOpen ? '收起设置' : '调整设置'} · 平台：{specLabel(specs.find(s => s.spec_id === targetSpecId))} ｜
+                创意沿用程度：{structureFidelity === 'high' ? '逐镜保留' : structureFidelity === 'medium' ? '保留钩子/CTA' : '叙事骨架'} ｜
+                语言：{language.trim() || '跟随原片'}
+              </UiButton>
+            </UiActionRow>
+            {settingsOpen && (
+              <div className="ui-form">
+                <div className="ui-form-grid">
+                  <UiFormRow label="任务名称" htmlFor="iv-task-name">
+                    <UiInput id="iv-task-name" value={taskName} onChange={e => setTaskName(e.target.value)}
+                      placeholder="自动生成（源视频名 + 日期）" />
+                  </UiFormRow>
+                  <UiFormRow label="媒体平台" htmlFor="iv-target-spec">
+                    <UiSelect id="iv-target-spec" value={targetSpecId} onChange={e => setTargetSpecId(e.target.value)}>
+                      <option value="">请选择平台 + 版位</option>
+                      {specs.map(s => (
+                        <option key={s.spec_id} value={s.spec_id}>{specLabel(s)}</option>
+                      ))}
+                    </UiSelect>
+                  </UiFormRow>
+                  <UiFormRow label="创意沿用程度" htmlFor="iv-fidelity">
+                    <UiSelect id="iv-fidelity" value={structureFidelity} onChange={e => setStructureFidelity(e.target.value)}>
+                      <option value="high">逐镜保留（推荐）</option>
+                      <option value="medium">保留钩子/CTA</option>
+                      <option value="low">仅叙事骨架</option>
+                    </UiSelect>
+                  </UiFormRow>
+                  <UiFormRow label="语言" htmlFor="iv-language">
+                    <UiSelect id="iv-language" value={language} onChange={e => setLanguage(e.target.value)}>
+                      <option value="">跟随原片</option>
+                      <option value="en">英文</option>
+                      <option value="zh">中文</option>
+                    </UiSelect>
+                  </UiFormRow>
+                </div>
+              </div>
+            )}
+          </div>
 
           <UiActionRow>
-            {/* V4.164/F01：填了有效链接即可提交，获取在 createJob 内串行完成 */}
+            {/* U05/主按钮：开始创作 = 启动原片分析与策划，非立即付费渲染 */}
             <UiButton variant="primary" block
               disabled={(!source && !(tab === 'url' && !!url.trim())) || creating || acquiring}
               onClick={() => void createJob()}>
-              {creating ? '提交中…' : '提交并自动解析'}
+              {creating ? '创建中…' : '开始创作'}
             </UiButton>
+            <div className="ui-field-hint">启动视频分析与创作策划，非立即付费渲染；脚本就绪后仍需确认与费用授权。</div>
           </UiActionRow>
         </div>
-
-        {/* V4.171：原片预览 + 元数据移到右侧滑出抽屉；这里只留一个触发入口，不占主布局高度。 */}
-        {source && (
-          <UiActionRow>
-            <UiButton block onClick={() => setSourceDrawerOpen(true)}>
-              查看源视频预览与元数据（{source.name || sourceLabel(source.source)}）
-            </UiButton>
-          </UiActionRow>
-        )}
       </UiCard>
 
       {/* ---- V4.171：右侧滑出抽屉 · 源视频预览与元数据（复用 ctd 抽屉样式） ---- */}

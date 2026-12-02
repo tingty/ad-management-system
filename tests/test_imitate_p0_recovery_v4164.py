@@ -35,13 +35,15 @@ class TestP0RecoveryV4164(unittest.TestCase):
 
     def test_02_create_job_is_serial(self):
         for token in ("let jobSource = source", "jobSource = await acquireUrl()",
-                      "if (!jobSource) return", "file: jobSource.file_path || jobSource.file || ''",
+                      "if (!jobSource) { submitFrozenRef.current = false; return }",
+                      "file: jobSource.file_path || jobSource.file || ''",
                       "name: taskName.trim() || jobSource.name || ''"):
             self.assertIn(token, self.page)
 
     def test_03_submit_enabled_with_link(self):
         self.assertIn("(!source && !(tab === 'url' && !!url.trim()))", self.page)
-        self.assertIn("提交并自动解析", self.page)
+        # V4.172/U05：主按钮统一「开始创作」（启动分析与策划，非立即付费渲染）。
+        self.assertIn("开始创作", self.page)
 
     def test_04_render_sends_empty_json_body(self):
         self.assertIn("body: JSON.stringify({})", self.api)

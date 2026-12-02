@@ -121,6 +121,9 @@ async def landing_analysis(req: LandingAnalysisRequest, db: Session = Depends(ge
     if result.get("gate_status") == "needs_input":
         raise HTTPException(422, detail={
             "message": "落地页证据不足，已在调用模型前阻断分析（needs_input）",
+            # V4.172/R01：结构化归因，前端据此显示具体原因（抓取失败/证据不足等），不含敏感信息。
+            "error_type": (result.get("failure") or {}).get("error_type") or "evidence_insufficient",
+            "reason": (result.get("failure") or {}).get("reason") or "落地页证据不足",
             "errors": result.get("blocked_reasons") or [],
             "evidence_gate": "needs_input",
             "fetch_quality": result.get("fetch_quality") or "",

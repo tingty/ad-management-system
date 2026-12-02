@@ -2873,3 +2873,17 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
   font-size: 22px; line-height: 1; color: var(--muted); cursor: pointer; }
 .ui-btn.ivsd-close:hover { color: var(--text); background: none; }
 .ivsd-body-stack .ui-video { width: 100%; margin-bottom: 4px; }
+
+/* ==================== V4.172：模仿创作视频 · 新建任务两栏 + 设置摘要 ==================== */
+.ui-imv-create { display: flex; flex-direction: column; gap: var(--ui-gap-lg, 16px); }
+.ui-imv-create-grid { display: grid; grid-template-columns: 52fr 48fr; gap: var(--ui-gap-lg, 16px); align-items: start; }
+.ui-imv-pane { min-width: 0; padding: var(--ui-gap-md, 12px); border: 1px solid var(--border, #e0e0e0); border-radius: 8px; }
+.ui-imv-pane-title { margin: 0 0 var(--ui-gap-md, 12px); font-size: 15px; font-weight: 600; line-height: var(--ui-control-h, 40px); }
+.ui-imv-required { font-size: 12px; font-weight: 500; color: #c92a2a; margin-left: 6px; }
+.ui-imv-optional { font-size: 12px; font-weight: 500; color: #2b8a3e; margin-left: 6px; }
+.ui-imv-summary { padding: var(--ui-gap-md, 12px); background: var(--muted-bg, #f8f9fa); border-radius: 6px; line-height: 1.7; }
+.ui-imv-hint-warn { color: #b45309; }
+.ui-imv-settings { border-top: 1px dashed var(--border, #e0e0e0); padding-top: var(--ui-gap-md, 12px); }
+@media (max-width: 720px) {
+  .ui-imv-create-grid { grid-template-columns: 1fr; }
+}

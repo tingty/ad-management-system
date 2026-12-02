@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session
 from models import ImitateAnalysisScript
 from creative_tasks import _now, _vision_model_cfg
 
-FRAMEWORK_VERSION = "imitate-analysis/1.1"
+FRAMEWORK_VERSION = "imitate-analysis/1.2"
 A_KEYS = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10")
 # E03：抽帧预算硬上限。场景变化 / 开场 / 转场邻域加密后仍不突破，控制视觉模型成本。
 FRAME_BUDGET = 12
@@ -149,7 +149,7 @@ A3 内容布局：{zones:[{frame,subject_zone,text_zone,logo_zone,blank_zone}], 
 A4 逐镜镜头表：{shots:[{index,tc_start,tc_end,duration,shot_size,camera,shooting,movement_path,subject_action,props,transition}]}
 A5 运动轨迹：{per_shot:[{index,subject_path,camera_path,element_speed}]}
 A6 色彩光影：{primary,secondary,accent,color_temp,saturation,contrast,tone,light_type,light_direction,light_change}（颜色必须是 #RRGGBB 估值，参考输入取色结果）
-A7 商业信息：{brand, copy, sales, promotion, occurrences:[{type,text,tc,position}], subtitle_style, voiceover_transcript, speech_rate}
+A7 商业信息：{brand, copy, sales, promotion, occurrences:[{type,text,tc,position}], subtitle_style, voiceover_transcript, speech_rate, product_observations:[{category,appearance,parts,action,brand_hint,on_screen_text,evidence_tc,frame_index,visibility,confidence}], product_unknowns:[]}（product_observations 只写画面可见的产品事实：category 类别、appearance 可见外观、parts 部件、action 使用动作、brand_hint 可见品牌线索、on_screen_text 画面文字；visibility 取值 visible（画面直接可见）或 inferred（基于可见事实的谨慎推断，须有 evidence_tc 支撑）；confidence 取值 low/medium/high；evidence_tc 只能引用真实抽帧时码，frame_index 为帧序号；看不见的一律放 product_unknowns，不得凭品牌或域名猜型号、价格、性能、疗效、排名、评价）
 A8 音频：{bgm_style, beat_points, sfx_points, voice_pause_stress, analysis_status, reason}（本次输入没有真实音频转写/节拍检测，analysis_status 必须写 unavailable，不得从画面臆造声音）
 A9 合规标记：{promise_numbers:[], absolute_terms:[], unverified_claims:[], needs_evidence:[]}
 A10 可模仿结论：{why_effective:[3-5 条字符串], hypothesis_notice, evidence_map:[{section,claim,evidence_tc,confidence,transferable}], hypotheses:[{claim,evidence_tc,confidence,transferable}]}（why_effective 与 hypotheses 都是创意假设，不是转化效果结论；每条必须带可见画面的时码与可信度）
@@ -186,6 +186,60 @@ def _parse_script(raw: str) -> tuple[dict, str]:
     return data, ""
 
 
+# V4.172/N01：产品观察条目归一。视觉可见（visible）与模型推断（inferred）分栏保存；
+# 置信度分档；未看到的写入 product_unknowns，绝不从品牌/域名猜型号、价格、性能或评价。
+_PRODUCT_OBS_FIELDS = ("category", "appearance", "parts", "action",
+                       "brand_hint", "on_screen_text")
+
+
+def _normalize_product_observations(value) -> tuple[list[dict], list[str]]:
+    """返回 (可见/推断分栏后的观察条目, 未知项)。只看画面可见事实，不臆造。"""
+    observations: list[dict] = []
+    unknowns: list[str] = []
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, dict):
+            continue
+        facts = {k: _one_line(item.get(k))[:200] for k in _PRODUCT_OBS_FIELDS}
+        if not any(facts.values()):
+            continue
+        visibility = str(item.get("visibility") or "").strip().lower()
+        if visibility not in ("visible", "inferred"):
+            visibility = "visible"
+        confidence = str(item.get("confidence") or "").strip().lower()
+        if confidence not in ("low", "medium", "high"):
+            confidence = "low" if visibility == "inferred" else "medium"
+        evidence_tc = _one_line(item.get("evidence_tc"))[:64]
+        try:
+            frame_index = int(item.get("frame_index")) if item.get("frame_index") not in (None, "") else 0
+        except (TypeError, ValueError):
+            frame_index = 0
+        observations.append({
+            **facts,
+            "visibility": visibility,
+            "confidence": confidence,
+            "evidence_tc": evidence_tc or "unverified",
+            "frame_index": max(0, frame_index),
+        })
+        if len(observations) >= 12:
+            break
+    for u in (value if isinstance(value, list) else []):
+        if isinstance(u, str) and _one_line(u):
+            unknowns.append(_one_line(u)[:200])
+        elif isinstance(u, dict):
+            for k in ("unknown", "unknowns", "missing"):
+                uv = u.get(k)
+                if isinstance(uv, str) and _one_line(uv):
+                    unknowns.append(_one_line(uv)[:200])
+                elif isinstance(uv, list):
+                    for x in uv:
+                        if isinstance(x, str) and _one_line(x):
+                            unknowns.append(_one_line(x)[:200])
+    # 去重并保持顺序
+    seen: set[str] = set()
+    unknowns = [u for u in unknowns if not (u in seen or seen.add(u))][:12]
+    return observations, unknowns
+
+
 def _normalize_script(data: dict) -> dict:
     """按 A1–A10 白名单归一，缺项补默认结构，保证脚本字段完整可编辑。"""
     defaults = {
@@ -201,7 +255,7 @@ def _normalize_script(data: dict) -> dict:
                "light_direction": "", "light_change": ""},
         "A7": {"brand": "", "copy": "", "sales": "", "promotion": "",
                "occurrences": [], "subtitle_style": "", "voiceover_transcript": "",
-               "speech_rate": ""},
+               "speech_rate": "", "product_observations": [], "product_unknowns": []},
         "A8": {"bgm_style": "", "beat_points": [], "sfx_points": [],
                "voice_pause_stress": "", "analysis_status": "unavailable",
                "reason": "未提供真实音频转写或节拍检测，不从画面臆造声音"},
@@ -219,6 +273,17 @@ def _normalize_script(data: dict) -> dict:
             out[k] = merged
         else:
             out[k] = dict(defaults[k])
+    # V4.172/N01：A7 产品观察分栏归一（可见/推断分离，未知项单列）。
+    obs, unknowns = _normalize_product_observations(out["A7"].get("product_observations"))
+    out["A7"]["product_observations"] = obs
+    if not isinstance(out["A7"].get("product_unknowns"), list):
+        out["A7"]["product_unknowns"] = []
+    merged_unknowns = list(out["A7"]["product_unknowns"]) + unknowns
+    seen_u: set[str] = set()
+    out["A7"]["product_unknowns"] = [
+        str(u)[:200] for u in merged_unknowns
+        if isinstance(u, str) and str(u).strip() and not (str(u) in seen_u or seen_u.add(str(u)))
+    ][:12]
     return out
 
 

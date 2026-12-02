@@ -44,7 +44,8 @@ class TestImitateUiV4154(unittest.TestCase):
         self.assertIn("ui-segmented", self.css)
 
     def test_03_one_click_flow(self):
-        self.assertIn("提交并自动解析", self.page)
+        # V4.172/U05：主按钮统一「开始创作」（启动分析与策划，非立即付费渲染）。
+        self.assertIn("开始创作", self.page)
         self.assertIn("auto_pipeline: true", self.page)
         self.assertIn("确认生成", self.page)
         # 任务卡片不再出现手动逐阶段触发按钮（脚本区空状态提示文案不算触发入口）

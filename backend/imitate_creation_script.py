@@ -504,20 +504,17 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
 
 
 def validate_for_confirm(script: dict) -> list[str]:
-    issues: list[str] = []
+    """V4.172/R06：确认闸门改由共享 validate_ready_to_render 给出一致结论。
+
+    保留 NO_COST_ESTIMATE（成本预估是本确认环节特有，不属于出片硬门），
+    其余无镜头 / 结构非法 / 档位规则统一走共享函数；产品简报不足不再阻断。
+    """
+    from imitate_creative_brief import validate_ready_to_render
     if not isinstance(script, dict):
         return ["SCRIPT_NOT_OBJECT"]
-    missing = [k for k in C_KEYS if not isinstance(script.get(k), dict)]
-    if missing:
-        issues.append("MISSING_SECTIONS:" + ",".join(missing))
-    if not _as_list((script.get("C3") or {}).get("shots")):
-        issues.append("NO_SHOTS")
-    if not ((script.get("C8") or {}).get("estimated_cost") or {}).get("amount"):
+    issues = validate_ready_to_render(script, check_duration=False)  # 本批不强制时长（提交二 R04 启用）
+    if isinstance(script, dict) and not ((script.get("C8") or {}).get("estimated_cost") or {}).get("amount"):
         issues.append("NO_COST_ESTIMATE")
-    for x in ((script.get("C7") or {}).get("blocking_issues") or []):
-        issues.append(str(x))
-    # V4.167/E02：档位规则不满足时退回脚本，不允许只改 fidelity 标签蒙混过关。
-    issues.extend(validate_migration(script, str((script.get("C2") or {}).get("fidelity") or "")))
     return issues
 
 
@@ -543,10 +540,11 @@ _CREATION_USER_TMPL = """请基于以下证据生成完整创作脚本 C1–C8 �
 【冻结目标规格 C1】{spec}
 【用户创作选项】{options}
 【结构保持度与可执行规则】{fidelity}
-【目标产品简报（唯一产品事实来源）】{brief}
+【统一创作上下文（source / 可见事实 / 待核项 / 溯源，唯一事实来源）】{context}
+【用户原始产品简报（供对照，不单独作为硬门）】{brief}
 【用户自由创作要求】{direction}
 
-再次强调：模仿方法论，不复制原片品牌、具体文案、销售说辞与促销数字；保留项必须改写并标注不逐字复制。产品信息缺失时写「待补充」，不得从原片推断。
+再次强调：模仿方法论，不复制原片品牌、具体文案、销售说辞与促销数字；保留项必须改写并标注不逐字复制。创作上下文 source=user_brief 时产品功能/价格/承诺只取用户资料；source=reference_video 时只使用原片画面可见的产品事实（observed_facts），不得从品牌/域名推断不可见的性能、疗效、排名、折扣或评价；claims_needing_review 仅作来源观察，不作确定卖点。产品信息不足不阻断创作，按纯结构演绎并如实标注。
 """
 
 
@@ -649,11 +647,15 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
             llm_pair = get_llm_with_info(db, "copy", allow_reuse=True)
         except Exception as e:
             return {"status": "unavailable", "reason": "统一模型路由失败：" + type(e).__name__}
+    # V4.172/N02：统一创作上下文——原片可见产品观察 + 用户可选资料，供提示词/确认/出片共用。
+    from imitate_creative_brief import resolve_creation_context
+    context = resolve_creation_context(req.get("product_brief"), analysis)
     user_text = _CREATION_USER_TMPL.format(
         analysis=json.dumps(analysis, ensure_ascii=False)[:9000],
         spec=json.dumps(spec, ensure_ascii=False),
         options=json.dumps(opts, ensure_ascii=False),
         fidelity=json.dumps(fidelity_rules(req.get("structure_fidelity")), ensure_ascii=False),
+        context=json.dumps(context, ensure_ascii=False)[:5000],
         brief=json.dumps(req.get("product_brief") or {}, ensure_ascii=False)[:4000],
         direction=str(req.get("creative_direction") or "")[:1000] or "（无）",
     )
@@ -685,7 +687,14 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
             "user_provided" if any((req.get("product_brief") or {}).get(k)
                                    for k in ("product_url", "product_analysis", "selling_points"))
             else "none"),
-        "fidelity_rules_version": "imitate-brief/1.0",
+        "fidelity_rules_version": FRAMEWORK_VERSION,
+        # V4.172/N02：统一创作上下文快照随脚本冻结，供确认/出片/展示共用同一来源结论。
+        "creation_context": {
+            "source": context.get("source"),
+            "warnings": list(context.get("warnings") or []),
+            "observed_count": len(context.get("observed_facts") or []),
+            "user_fact_count": len(context.get("user_facts") or []),
+        },
     }
     out = _write_creation(db, row, script=script, meta=meta, status="ready")
     return {**out, "status": "ok", "cached": False}

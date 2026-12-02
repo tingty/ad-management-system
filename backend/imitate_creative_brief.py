@@ -16,7 +16,7 @@ import copy
 import re
 from typing import Optional
 
-FRAMEWORK_VERSION = "imitate-brief/1.0"
+FRAMEWORK_VERSION = "imitate-brief/1.1"
 LEVELS = ("high", "medium", "low")
 
 # E01：产品身份 + 至少一个主推卖点是「事实充分」的最低门槛。
@@ -247,3 +247,138 @@ def product_claim_issues(script: dict, brief: Optional[dict], analysis: Optional
             out.append("PRODUCT_CLAIM_UNVERIFIED")
             break
     return out
+
+
+# ---------------------------------------------------------------------------
+# V4.172 / N02：统一创作上下文（纯函数，不碰库、不调模型）
+# ---------------------------------------------------------------------------
+def _brief_fact_list(brief: Optional[dict]) -> list[dict]:
+    """把用户可选资料转为带来源的已确认事实;不编造、不补齐。"""
+    b = brief if isinstance(brief, dict) else {}
+    out: list[dict] = []
+    for point in _text_list(b.get("selling_points")):
+        out.append({"kind": "selling_point", "value": point[:300],
+                    "visibility": "user_provided", "confidence": "high"})
+    for key in ("product_analysis", "audience", "conversion_goal"):
+        val = _text(b.get(key))
+        if val:
+            out.append({"kind": key, "value": val[:600],
+                        "visibility": "user_provided", "confidence": "high"})
+    url = _text(b.get("product_url"))
+    if url:
+        out.append({"kind": "product_url", "value": url[:1024],
+                    "visibility": "user_provided", "confidence": "high"})
+    return out
+
+
+def resolve_creation_context(user_brief: Optional[dict] = None,
+                             analysis: Optional[dict] = None) -> dict:
+    """把「用户可选资料」和「原片产品观察」合并成唯一创作上下文快照。
+
+    消费方：创作提示词 / 确认闸门 / 出片编译共用同一份结果，避免各读各的。
+    - source = reference_video（仅原片）| user_brief（仅用户）| mixed（两者都有）
+    - observed_facts：原片 A7.product_observations 的可见事实（visible）
+    - claims_needing_review：原片推断项 + 原片商业信息 + 用户自述待核项
+    - 产品事实「可选」：无用户资料也返回正常上下文，绝不因缺卖点 / 缺链接阻断。
+    """
+    a = analysis if isinstance(analysis, dict) else {}
+    a7 = a.get("A7") or {}
+    observations = a7.get("product_observations") if isinstance(a7, dict) else []
+    observed: list[dict] = []
+    inferred: list[dict] = []
+    for o in observations if isinstance(observations, list) else []:
+        if not isinstance(o, dict):
+            continue
+        item = {
+            "kind": "observed_product",
+            "value": " ".join(
+                _text(o.get(k)) for k in ("category", "appearance", "parts", "action",
+                                          "brand_hint", "on_screen_text")
+            ).strip(),
+            "visibility": str(o.get("visibility") or "visible"),
+            "confidence": str(o.get("confidence") or "low"),
+            "evidence_tc": _text(o.get("evidence_tc")),
+            "frame_index": o.get("frame_index"),
+        }
+        if not item["value"]:
+            continue
+        if item["visibility"] == "inferred":
+            inferred.append(item)
+        else:
+            observed.append(item)
+
+    user_facts = _brief_fact_list(user_brief)
+    source = ("mixed" if user_facts and observed
+              else "user_brief" if user_facts
+              else "reference_video")
+
+    claims: list[dict] = list(inferred)
+    # 原片 OCR 商业信息属来源观察，不自动成为已核实投放事实。
+    for key in ("brand", "sales", "promotion", "copy"):
+        val = _text(a7.get(key)) if isinstance(a7, dict) else ""
+        if val:
+            claims.append({"kind": "reference_commercial", "value": val[:300],
+                           "visibility": "reference_observed", "confidence": "low",
+                           "note": "原片商业信息，仅作来源观察，不自动成为新片已核实事实"})
+    unknowns = (a7.get("product_unknowns") if isinstance(a7, dict) else []) or []
+
+    warnings: list[str] = []
+    if not user_facts and not observed:
+        warnings.append("无产品事实来源：原片未观察到可见产品，用户也未提供补充，按纯结构模仿并如实标注")
+    if user_facts and observed:
+        warnings.append("原片观察与用户资料同时存在：产品功能/价格/承诺只取用户资料，原片仅提供创作机制")
+    if inferred:
+        warnings.append("含基于画面的谨慎推断项，置信度较低，不作为确定卖点")
+    if unknowns:
+        warnings.append("原片存在未识别产品信息：" + "、".join(str(u)[:60] for u in unknowns[:3]))
+
+    return {
+        "framework_version": FRAMEWORK_VERSION,
+        "source": source,
+        "user_facts": user_facts,
+        "observed_facts": observed,
+        "claims_needing_review": claims,
+        "warnings": warnings,
+        "source_refs": {
+            "reference": [{"evidence_tc": o.get("evidence_tc"), "frame_index": o.get("frame_index")}
+                          for o in observed if o.get("evidence_tc")][:10],
+            "user": [{"kind": f["kind"]} for f in user_facts][:10],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# V4.172 / R06：确认与出片共用的硬门（同一脚本 / 上下文给出一致结论）
+# ---------------------------------------------------------------------------
+def validate_ready_to_render(script: Optional[dict], *, confirmed: bool = True,
+                             target_duration_sec: int = 0,
+                             check_duration: bool = True) -> list[str]:
+    """只保留真正阻断项：无镜头 / 无时长 / 结构非法 / 未确认。
+
+    产品简报是否填写、链接是否成功、有无卖点都不再是通用硬门——这些只产生 warning。
+    每次返回同一口径，供确认端点与 render 快照共用，避免两闸门不一致。
+    """
+    s = script if isinstance(script, dict) else {}
+    issues: list[str] = []
+    if not confirmed:
+        issues.append("NOT_CONFIRMED")
+    required = ("C1", "C2", "C3", "C5", "C6", "C7", "C8")
+    missing = [k for k in required if not isinstance(s.get(k), dict)]
+    if missing:
+        issues.append("MISSING_SECTIONS:" + ",".join(missing))
+    shots = [x for x in ((s.get("C3") or {}).get("shots") or [])
+             if isinstance(x, dict) and x.get("keep") is not False]
+    if not shots:
+        issues.append("NO_SHOTS")
+    if check_duration:
+        try:
+            duration = int(target_duration_sec or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        if duration <= 0:
+            issues.append("NO_TARGET_DURATION")
+    # 结构非法：合规阻断项与档位规则仍必须拦截（与简报可选无关）。
+    for x in ((s.get("C7") or {}).get("blocking_issues") or []):
+        issues.append(str(x))
+    issues.extend(validate_migration(s, str((s.get("C2") or {}).get("fidelity") or "")))
+    return issues

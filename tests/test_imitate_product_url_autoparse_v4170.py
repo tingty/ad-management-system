@@ -46,28 +46,31 @@ class TestProductUrlAutoParseV4170(unittest.TestCase):
         self.assertIn("https?:\\/\\/", txt)
 
     def test_04_dedup_and_race_guards(self):
-        """同 URL 去重 + 竞态序号，防止重复调用与乱序结果覆盖。"""
+        """同 URL 去重 + 竞态序号 + AbortController 取消，防止重复调用与乱序结果覆盖。"""
         txt = page()
-        self.assertIn("autoAnalyzedUrlRef", txt)
-        self.assertIn("autoAnalyzeSeqRef", txt)
-        self.assertIn("autoAnalyzedUrlRef.current === url", txt)
-        self.assertIn("seq !== autoAnalyzeSeqRef.current", txt)
+        # V4.172/R02：ref 更名，并新增 AbortController 取消在飞请求。
+        self.assertIn("analyzedUrlRef", txt)
+        self.assertIn("analyzeSeqRef", txt)
+        self.assertIn("analyzedUrlRef.current === url", txt)
+        self.assertIn("seq !== analyzeSeqRef.current", txt)
+        self.assertIn("AbortController", txt)
+        self.assertIn(".abort()", txt)
 
     def test_05_manual_button_kept_as_fallback(self):
         """失败后可手动重试：按钮仍调用 analyzeProduct，且文案为重新解析。"""
         txt = page()
         self.assertIn("const analyzeProduct = () =>", txt)
-        self.assertIn("重新解析产品链接", txt)
+        self.assertIn("重新解析", txt)
         self.assertIn("onClick={() => analyzeProduct()}", txt)
 
     def test_06_failure_degrades_locally_not_global(self):
-        """自动失败走局部 ui-message 提示，不弹全局 setMsg 红字打断录入。"""
+        """自动失败走局部状态提示（analysisState=failed），不弹全局 setMsg 红字打断录入。"""
         txt = page()
         self.assertIn("setAutoAnalyzeHint", txt)
-        self.assertIn("自动解析未通过真实模型", txt)
-        self.assertIn("自动解析失败", txt)
-        # 局部提示用既有 ui-message + err/ok，不自造样式类
-        self.assertIn('className={`ui-message ${/失败|未通过/.test(autoAnalyzeHint) ? \'err\' : \'ok\'}`}', txt)
+        # V4.172/R01/R02：失败以状态机 + 具体原因展示，文案改为「未解析成功」，局部提示在右区内。
+        self.assertIn("analysisState === 'failed'", txt)
+        self.assertIn("未解析成功", txt)
+        self.assertIn("ui-imv-hint-warn", txt)
 
     def test_07_mock_result_never_treated_as_fact(self):
         """与既有红线一致：source!=llm 或 fallback 时不写入产品事实。"""
@@ -86,22 +89,26 @@ class TestProductUrlAutoParseV4170(unittest.TestCase):
         for comp in ("UiInput", "UiFormRow", "UiActionRow", "UiButton"):
             self.assertIn("<%s" % comp, txt)
 
-    def test_10_no_self_invented_css_class(self):
-        """失败提示不得引入不存在于 styles.css 的自造 class。"""
+    def test_10_no_undefined_css_class(self):
+        """失败提示用的 class 必须在 styles.css 有定义（样式集中管理，禁内联）。"""
         txt = page()
-        self.assertNotIn("ui-field-hint-warn", txt)
         css = CSS.read_text(encoding="utf-8")
+        # V4.172：ui-imv-hint-warn 为集中定义的新语义类，允许使用且必须在 css 中有定义。
+        if "ui-imv-hint-warn" in txt:
+            self.assertIn(".ui-imv-hint-warn", css)
         self.assertIn("ui-message", css)
 
     def test_11_autoparse_uses_landing_analysis_api(self):
-        """自动解析复用既有落地页分析接口，不新造后端契约。"""
+        """自动解析复用既有落地页分析接口，不新造后端契约；透传 AbortSignal。"""
         txt = page()
-        self.assertIn("api.landingAnalysis({ url })", txt)
+        self.assertIn("api.landingAnalysis({ url: targetUrl }", txt)
+        self.assertIn("signal: controller.signal", txt)
 
     def test_12_reset_dedup_on_clear(self):
-        """链接被清空/改写时重置去重，便于重新填入后再次自动解析。"""
+        """链接被清空/改写时重置去重并 abort 在飞请求，便于重新填入后再次自动解析。"""
         txt = page()
-        self.assertIn("autoAnalyzedUrlRef.current = ''", txt)
+        self.assertIn("analyzedUrlRef.current = ''", txt)
+        self.assertIn("analyzeSeqRef.current += 1", txt)
 
 
 if __name__ == "__main__":

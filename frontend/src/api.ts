@@ -1001,16 +1001,22 @@ async function req<T>(path: string, opts: RequestInit = {}): Promise<T> {
       throw new Error(`服务暂时不可用（${code}${byGateway ? ' · 网关' : ''}）：${hint}`)
     }
     let detail = t
+    let detailObj: any = null
     try {
       const d = JSON.parse(t).detail
+      detailObj = d && typeof d === 'object' && !Array.isArray(d) ? d : null
       // V4.40 / F08：服务端规则校验返回结构化错误对象时，展开成人读原因
       detail = typeof d === 'string' ? d
         : Array.isArray(d) ? d.map((x: any) => x?.msg || x?.message || String(x)).join('；')
         : d && typeof d === 'object'
-          ? [d.message, ...(Array.isArray(d.errors) ? d.errors : [])].filter(Boolean).join('；')
+          ? [d.message, ...(Array.isArray(d.reason) ? [d.reason] : []), ...(Array.isArray(d.errors) ? d.errors : [])].filter(Boolean).join('；')
           : t
     } catch { /* 保留原文 */ }
-    throw new Error(`请求失败 ${res.status}: ${detail || res.statusText}`)
+    // V4.172/R01：在 Error 上保留结构化归因（error_type/reason 等），不影响既有 message 展示。
+    const err: any = new Error(`请求失败 ${res.status}: ${detail || res.statusText}`)
+    if (detailObj) err.detail = detailObj
+    err.status = res.status
+    throw err
   }
   return res.json() as Promise<T>
 }
@@ -1117,8 +1123,11 @@ export const api = {
   logStats: () => req<LogStats>('/api/log-stats'),
   // V4.86：登出记录（失败不阻断本地登出，由调用方 catch）
   logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  landingAnalysis: (payload: { url?: string; text?: string }) =>
-    req<LandingAnalysis>('/api/landing-analysis', { method: 'POST', body: JSON.stringify(payload) }),
+  // V4.172/R02：第二参数透传 AbortSignal，供产品链接 URL 变更时取消在飞解析请求。
+  landingAnalysis: (payload: { url?: string; text?: string }, opts?: { signal?: AbortSignal }) =>
+    req<LandingAnalysis>('/api/landing-analysis', {
+      method: 'POST', body: JSON.stringify(payload), signal: opts?.signal,
+    }),
   // 素材创作：营销推广的媒体平台设置 —— 平台规格目录
   mediaPlatforms: () =>
     req<MediaPlatform[]>('/api/media-platforms'),

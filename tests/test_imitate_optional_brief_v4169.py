@@ -144,9 +144,10 @@ class TestScriptAndGate(unittest.TestCase):
 
     def test_08_render_gate_allows_pure_structure(self):
         import imitate_render as ir
-        self.assertIn('brief_declared == "user_provided"', _read("backend/imitate_render.py"))
-        self.assertNotIn('"product_brief_status" in c7 and str(c7.get("product_brief_status")',
-                         _read("backend/imitate_render.py"))
+        # V4.172/R06：产品简报（含"填了但不足"）不再是出片硬门，纯结构模仿可继续。
+        src = _read("backend/imitate_render.py")
+        self.assertNotIn('brief_declared == "user_provided"', src)
+        self.assertNotIn('"product_brief_status" in c7 and str(c7.get("product_brief_status")', src)
 
 
 class TestFrontendOptional(unittest.TestCase):
@@ -155,7 +156,9 @@ class TestFrontendOptional(unittest.TestCase):
         cls.page = _read("frontend/src/pages/ImitateVideo.tsx")
 
     def test_09_summary_marked_optional(self):
-        self.assertIn("选填 · 填写可提高产品准确度", self.page)
+        # V4.172/界面简化：产品信息独立可见且始终标「可选」。
+        self.assertIn('aria-label="产品信息"', self.page)
+        self.assertIn("可选", self.page)
         self.assertNotIn("主推卖点必填", self.page)
 
     def test_10_create_job_no_missing_block(self):
@@ -168,7 +171,8 @@ class TestFrontendOptional(unittest.TestCase):
         self.assertNotIn("missing.push('主推卖点')", self.page)
 
     def test_12_submit_not_gated_by_brief(self):
-        self.assertIn("不填写也能提交并自动分析原片", self.page)
+        # V4.172：产品始终可选，不填使用原片产品，文案见右栏说明。
+        self.assertIn("不填则根据原视频中的产品创作", self.page)
 
 
 if __name__ == "__main__":

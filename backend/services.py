@@ -668,6 +668,44 @@ def _local_landing(url: str, page: dict) -> dict:
     }
 
 
+def landing_failure(result: dict) -> dict:
+    """V4.172/R01：把落地页分析的非成功原因归类为前端可读结构。
+
+    只输出 error_type / reason / 建议配置 id / request_id，绝不携带 api_key、
+    base_url 或上游原始响应。成功（source=llm 且非 fallback）返回空 dict。
+    """
+    src = str((result or {}).get("source") or "")
+    gate = str((result or {}).get("gate_status") or "")
+    info = (result or {}).get("model_info") or {}
+    if src == "llm" and not info.get("fallback"):
+        return {}
+    etype = str(info.get("error_type") or "")
+    reason = ""
+    if gate == "needs_input":
+        etype = etype or "evidence_insufficient"
+        reasons = (result or {}).get("blocked_reasons") or []
+        reason = "落地页证据不足，调用模型前已阻断" + (
+            "：" + "；".join(str(x)[:60] for x in reasons[:3]) if reasons else "")
+    else:
+        try:
+            from providers import llm_error_text
+            reason, _ = llm_error_text(etype)
+        except Exception:
+            reason = ""
+        if not info.get("provider"):
+            etype = etype or "model_not_configured"
+            reason = "未配置可用的真实大模型（analysis/copy）"
+        if not reason:
+            reason = ("模型未返回有效结果" if etype in ("invalid_response", "parse_error")
+                      else "产品链接未通过真实模型分析")
+    return {
+        "error_type": etype or "analysis_failed",
+        "reason": reason[:300],
+        "config_id": info.get("config_id"),
+        "request_id": str(info.get("request_id") or "")[:80],
+    }
+
+
 async def analyze_landing_concise(db, url, text, page=None) -> dict:
     """素材创作：落地页分析。抓取 → 拼接提示词 → 调用已配置大模型推理 → 规整 8 字段。
 
@@ -720,11 +758,13 @@ async def analyze_landing_concise(db, url, text, page=None) -> dict:
         # 没有事实证据就不进模型，也不从 URL / 行业常识猜产品事实。
         # 由 router 把 needs_input 转成结构化 422，前端展示具体原因。
         _blocked_llm, _blocked_info = _resolve_model(db)
-        return {
+        _out = {
             **evidence_fields, **_local_landing(url, page), **identity,
             "model_info": finalize_invocation(_blocked_info, _blocked_llm, False),
             "source": "blocked", "gate_status": "needs_input",
         }
+        _out["failure"] = landing_failure(_out)
+        return _out
 
     sys_prompt = get_landing_prompt(db)
     user_prompt = build_landing_prompt(url, text, page, evidence_pack=pack)
@@ -732,9 +772,11 @@ async def analyze_landing_concise(db, url, text, page=None) -> dict:
 
     # 没有任何可用的真实模型配置：直接走本地兜底，明确标注
     if not info["provider"]:
-        return {**evidence_fields, **_local_landing(url, page), **identity,
+        _out = {**evidence_fields, **_local_landing(url, page), **identity,
                 "model_info": finalize_invocation(info, llm, False),
                 "source": "local", "gate_status": "ok"}
+        _out["failure"] = landing_failure(_out)
+        return _out
 
     try:
         resp = await llm.chat(sys_prompt, user_prompt)
@@ -745,7 +787,7 @@ async def analyze_landing_concise(db, url, text, page=None) -> dict:
         info = finalize_invocation(info, llm, parsed_ok)
         if parsed_ok:
             data = _normalize_landing(raw, input_url, pack)
-            return {**evidence_fields, **data, **identity, "model_info": info,
+            _out = {**evidence_fields, **data, **identity, "model_info": info,
                     # 模型引用的编号写入 evidence_chain / evidence_invalid_ids；
                     # evidence_ids 恒定表示本次可用快照全集，供下游校验
                     "evidence_ids": evidence_fields["evidence_ids"],
@@ -753,10 +795,14 @@ async def analyze_landing_concise(db, url, text, page=None) -> dict:
                     "evidence_snapshot_id": evidence_fields["evidence_snapshot_id"],
                     "source": "mock" if info["fallback"] else "llm",
                     "gate_status": "ok"}
+            _out["failure"] = landing_failure(_out)
+            return _out
         print(f"[landing] 模型返回无法解析为 8 字段 JSON（len={len(resp)}），回退本地构造")
     except Exception as e:
         print("[landing] llm failed:", str(e)[:140])
         info = finalize_invocation(info, llm, False)
     # 模型调用 / 解析失败：本地兜底，但保留实际调用信息与证据链进行追溯
-    return {**evidence_fields, **_local_landing(url, page), **identity,
+    _out = {**evidence_fields, **_local_landing(url, page), **identity,
             "model_info": info, "source": "local", "gate_status": "ok"}
+    _out["failure"] = landing_failure(_out)
+    return _out
