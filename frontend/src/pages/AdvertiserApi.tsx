@@ -282,11 +282,17 @@ export default function AdvertiserApi() {
     setFetchingId(id); setMsg(null)
     try {
       const r = await advertiserApi.fetchConnection(id, windowPayload(windowSince, windowBefore))
+      // V4.160：后端统一 fetched_count（暂留 fetched 别名）；跳过数、首个告警与失败原因
+      // 直接呈现在现有消息区，不再只显示"告警 N 条"或把全跳过当成功。
+      const fetched = r.fetched_count ?? (r as any).fetched ?? 0
+      const skipped = r.skipped ?? 0
+      const reason = r.reason || r.error || ''
+      const firstWarning = r.warnings?.[0] || ''
+      const detail = `拉取 ${fetched} 条：新增 ${r.inserted ?? 0} / 更新 ${r.updated ?? 0} / 未变 ${r.unchanged ?? 0} / 跳过 ${skipped}`
       if (!r.ok) {
-        setMsg({ kind: 'err', text: `拉取失败：${r.error || '上游返回异常'}` })
+        setMsg({ kind: 'err', text: `拉取未完整（${r.status || 'failed'}）：${detail}${reason ? ` · ${reason}` : firstWarning ? ` · ${firstWarning}` : ''}` })
       } else {
-        const warnings = r.warnings?.length ? ` · 告警 ${r.warnings.length} 条` : ''
-        setMsg({ kind: 'ok', text: `拉取 ${r.fetched_count ?? 0} 条明细：新增 ${r.inserted ?? 0} / 更新 ${r.updated ?? 0} / 未变 ${r.unchanged ?? 0}${warnings}` })
+        setMsg({ kind: 'ok', text: `${detail}${firstWarning ? ` · ${firstWarning}` : ''}` })
       }
       await load()
     } catch (e: any) {

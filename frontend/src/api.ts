@@ -1561,7 +1561,11 @@ export interface ApiFetchResult {
   window_since: string
   window_before: string
   http_code?: number
+  // V4.160：fetched_count 为权威字段；fetched 是后端暂留的兼容别名
   fetched_count?: number
+  fetched?: number
+  status?: 'success' | 'partial' | 'failed'
+  reason?: string
   inserted?: number
   updated?: number
   unchanged?: number

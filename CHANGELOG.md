@@ -2,6 +2,32 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.160 广告主同步：真实状态判定、手动复用完整翻页与模板防错（第一批）
+**发布日期**：2026-12-02 15:47
+**变更类型**：新增、修复、优化
+**涉及模块**：广告主数据、数据接入与落库、调度与历史回填、运行记录、前端消息区与 API 封装、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：依据《PartnerStack 广告主报表无数据排查与 AI 修复说明》第一批修复同步结果失真。原实现存在四类问题：全部明细被跳过仍记 success、手动「立即拉取」只取一页而调度完整翻页、拉取条数字段契约不一致（后端 `fetched` / 前端读 `fetched_count`）、空模板码静默回退 CJ。本版提取共用状态判定函数，手动入口复用调度器完整翻页链路，模板缺失即失败，并统一字段与消息展示。历史缺数补数、回填完成标记与精确时间口径分别留第二、三批。
+**更新要点**
+- 【新增】`advertiser_scheduler.evaluate_run(stats)`：按 `processed=inserted+updated+unchanged`、`fetched=processed+skipped` 守恒判定；`fetched>0 且 processed=0` / 跳过告警 → failed，分页未完成 → partial，空窗口与全 unchanged 幂等重跑 → success；三入口共用同一判定。
+- 【优化】`fetch_window` 补齐分页终止原因：空游标 / 游标重复 / 空页 / MAX_PAGES 触顶均标记 `stop_reason` 且 `payload_complete=false`，不再当完整成功；统计含 pages/cursor/warnings 写入 `cursor_json`。
+- 【修复】`routers.api_advertiser_fetch` 改为调用 `advertiser_scheduler.execute_run(mode=manual)`，复用唯一翻页与落库链路，保留 owner / 禁用 / Token 校验；不再自行单页拉取与默认 CJ 落库。
+- 【新增】`_validate_template(db, conn)`：模板缺失 / 未知 / 幂等主键映射缺失直接失败，禁止 `or CJ_TEMPLATE_ID` 静默回退；fetch_window 与回填重算均改用校验后的 template_id。
+- 【修复】`execute_run` 异常分支先 `rollback` 再写 failed 状态，避免事务失败后错误状态无法留存；返回 `fetched_count` 权威字段并暂留 `fetched` 别名。
+- 【优化】前端 `ApiFetchResult` 与 `fetchNow`：读 `fetched_count ?? fetched ?? 0`，消息区同时显示跳过数、状态与首个具体告警/失败原因，不把全跳过显示成成功。
+- 【新增】专项测试 `tests/test_advertiser_run_truth_v4160.py`：15 项覆盖状态判定、模板防错、手动多页、全跳过失败、分页未完成、空窗口成功、异常 rollback、运行记录统计与前端字段契约；同步更新 v4155 静态守约以匹配新链路。
+**本次优化与更改的功能 / 模块**
+- 【优化】广告主「立即拉取明细」与调度 / 回填行为一致，两页以上 Reward 完整入库，`has_more=true` 不再提前成功。
+- 【优化】运行记录与消息区反映真实处理结果，可据此判断是否需要历史补数；报表数据本身与页面布局不变。
+**影响范围**
+- 后端：改 `advertiser_scheduler.py`、`routers.py` 手动 fetch 端点；不改 ingest 核心、模板定义、视图、报表筛选与导出。既有 CJ / Awin / PartnerStack / Rakuten 模板映射与 owner 隔离不变。
+- 前端：仅改 `AdvertiserApi.tsx` 消息区与 `api.ts` 类型；不改布局、导航与样式。
+- 数据：不自动补历史数据；11 月缺数仍须按生产恢复顺序单独回填。无表结构变更、无数据迁移。
+- 回滚：回退本版代码即可恢复旧行为；运行记录中新增的 `stop_reason` 等键为 JSON 扩展，旧代码忽略即可。
+**验证**
+- 专项：V4.160 15 passed；广告主全套 271 passed；全新库全量回归 Ran 920 / OK（2 skipped），比基线多 15 项即本次新增专项。
+- 前端：`npx tsc --noEmit` 通过；`npm run build` 生产构建通过。
+- 发版：`prepare_release --sync` 重建发布数据后独立进程 `--check` 校验系统版本、CHANGELOG 与发布数据一致。
+
 ## V4.159 广告主 API：修复测试接口 500 与测试抽屉 CJ 文案串台
 **发布日期**：2026-12-02 15:30
 **变更类型**：新增、修复、优化

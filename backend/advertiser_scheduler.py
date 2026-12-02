@@ -179,6 +179,56 @@ def _has_success_run(db: Session, conn_id: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# V4.160：运行状态统一判定（手动 / 调度 / 回填共用一个事实来源）
+# ---------------------------------------------------------------------------
+def _validate_template(db: Session, conn: ApiConnection) -> str:
+    """校验连接的模板与主键映射；缺失 / 未知 / 无主键映射直接失败，不静默回退 CJ。"""
+    code = str(getattr(conn, "template_code", "") or "").strip()
+    if not code:
+        raise RuntimeError("连接未配置 API 模板，无法拉取（禁止默认回退 CJ）")
+    if not advertiser_api.template_by_code(code):
+        raise RuntimeError(f"未知 API 模板 {code}，无法拉取（禁止默认回退 CJ）")
+    ext_source = advertiser_ingest.semantic_source(
+        db, code, "source_record.external_id")
+    if not ext_source:
+        raise RuntimeError(f"模板 {code} 缺少幂等主键映射，无法安全落库")
+    return code
+
+
+def evaluate_run(stats: dict) -> tuple[bool, str, str]:
+    """按统计守恒判定一次拉取的真实状态，返回 (ok, status, reason)。
+
+    processed = inserted + updated + unchanged；守恒要求 fetched == processed + skipped。
+    - fetched=0：完整空窗口，成功；
+    - fetched>0 且 processed=0（全跳过 / 主键缺失）：失败；
+    - skipped>0 或部分页未完整：partial，非零处理但不可视作完整成功；
+    - 非守恒 / 主键缺失告警：失败；
+    - 其余（含全 unchanged 幂等重跑）：成功。
+    """
+    fetched = int(stats.get("fetched") or 0)
+    inserted = int(stats.get("inserted") or 0)
+    updated = int(stats.get("updated") or 0)
+    unchanged = int(stats.get("unchanged") or 0)
+    skipped = int(stats.get("skipped") or 0)
+    warnings = list(stats.get("warnings") or [])
+    processed = inserted + updated + unchanged
+    if fetched != processed + skipped:
+        return False, "failed", (
+            f"统计不守恒：fetched={fetched} != processed={processed} + skipped={skipped}")
+    dropped = [w for w in warnings if "跳过" in str(w)]
+    if fetched > 0 and processed == 0:
+        return False, "failed", (dropped[0] if dropped
+                                 else f"拉取 {fetched} 条但无一条落库（processed=0）")
+    if dropped:
+        return False, "failed", dropped[0]
+    if not bool(stats.get("payload_complete", True)):
+        return False, "partial", "分页未完成（payload_complete=false 或触顶/游标异常）"
+    if skipped > 0:
+        return False, "partial", f"部分明细被跳过：skipped={skipped}"
+    return True, "success", ""
+
+
+# ---------------------------------------------------------------------------
 # 单窗口拉取（游标翻页 + 幂等落库 + 运行记录）
 # ---------------------------------------------------------------------------
 async def fetch_window(db: Session, conn: ApiConnection, *, since: str, before: str,
@@ -187,13 +237,15 @@ async def fetch_window(db: Session, conn: ApiConnection, *, since: str, before: 
     token = advertiser_api.decrypt_token(conn.token_enc or "")
     if not token:
         raise RuntimeError("Token 解密失败，请重新填写")
+    template_id = _validate_template(db, conn)
     stats = {"fetched": 0, "inserted": 0, "updated": 0, "unchanged": 0,
              "skipped": 0, "warnings": [], "pages": 0, "cursor": "",
-             "max_commission_id": "", "payload_complete": True}
+             "max_commission_id": "", "payload_complete": True,
+             "stop_reason": "complete"}
     cursor = ""
     while stats["pages"] < MAX_PAGES:
         result = await advertiser_api.test_connection(
-            template_code=conn.template_code or "", endpoint=conn.endpoint or "",
+            template_code=template_id, endpoint=conn.endpoint or "",
             token=token, cid=conn.cid or "", since_event_date=since,
             before_event_date=before, since_commission_id=cursor, full_records=True)
         if not result.get("ok"):
@@ -202,7 +254,7 @@ async def fetch_window(db: Session, conn: ApiConnection, *, since: str, before: 
         batch = advertiser_ingest.ingest_records(
             db, records=result.get("all_records") or [],
             connection_id=conn.id, run_id=run.id if run else None,
-            template_id=conn.template_code or advertiser_ingest.CJ_TEMPLATE_ID)
+            template_id=template_id)
         for key in ("fetched", "inserted", "updated", "unchanged", "skipped"):
             stats[key] += int(batch.get(key) or 0)
         stats["warnings"].extend(batch.get("warnings") or [])
@@ -210,10 +262,32 @@ async def fetch_window(db: Session, conn: ApiConnection, *, since: str, before: 
         complete = bool(result.get("payload_complete"))
         stats["max_commission_id"] = max_id
         stats["payload_complete"] = complete
-        if complete or not max_id or max_id == cursor:
+        if complete:
+            stats["stop_reason"] = "complete"
+            break
+        # V4.160：未完成分页的异常终止都要显式标记，不能当完整成功。
+        page_records = result.get("all_records") or []
+        if not max_id:
+            stats["stop_reason"] = "empty_cursor"
+            stats["payload_complete"] = False
+            stats["warnings"].append("分页未完成：上游未返回游标")
+            break
+        if max_id == cursor:
+            stats["stop_reason"] = "cursor_repeat"
+            stats["payload_complete"] = False
+            stats["warnings"].append("分页未完成：游标重复，停止翻页")
+            break
+        if not page_records:
+            stats["stop_reason"] = "empty_page"
+            stats["payload_complete"] = False
+            stats["warnings"].append("分页未完成：出现空页，停止翻页")
             break
         cursor = max_id
         await asyncio.sleep(page_delay())
+    else:
+        stats["stop_reason"] = "max_pages"
+        stats["payload_complete"] = False
+        stats["warnings"].append(f"分页未完成：达到 MAX_PAGES={MAX_PAGES}")
     stats["cursor"] = cursor
     return stats
 
@@ -230,9 +304,14 @@ async def execute_run(db: Session, conn: ApiConnection, *, mode: str,
     conn.last_sync_at = datetime.utcnow()
     db.commit()
     db.refresh(run)
+    verdict: dict = {}
     try:
         stats = await fetch_window(db, conn, since=since, before=before, run=run)
-        run.status = "success"
+        # V4.160：状态不再无条件 success，按共用判定函数决定 success/partial/failed。
+        ok, status, reason = evaluate_run(stats)
+        verdict = {"ok": ok, "status": status, "reason": reason}
+        run.status = status
+        run.error = reason[:500] if reason else None
         run.fetched_count = stats["fetched"]
         run.inserted_count = stats["inserted"]
         run.updated_count = stats["updated"]
@@ -240,16 +319,29 @@ async def execute_run(db: Session, conn: ApiConnection, *, mode: str,
             "mode": mode, "pages": stats["pages"], "cursor": stats["cursor"],
             "max_commission_id": stats["max_commission_id"],
             "payload_complete": stats["payload_complete"],
+            "stop_reason": stats.get("stop_reason", ""),
             "warnings": stats["warnings"][:20],
         }
-        result = {"run_id": run.id, "ok": True, "window_since": since,
-                  "window_before": before, **stats}
+        # V4.160：fetched_count 为权威字段，fetched 暂留兼容别名。
+        result = {"run_id": run.id, "ok": ok, "status": status, "reason": reason,
+                  "window_since": since, "window_before": before,
+                  "fetched_count": stats["fetched"], **stats}
     except Exception as exc:
+        # V4.160：先 rollback 清掉失败事务，否则后续写 failed 状态会再次异常而无法留存。
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        # rollback 会让已 add 的 run 变为过期对象，重新取回再写状态。
+        run = db.query(ApiFetchRun).filter_by(
+            connection_id=conn.id, run_mode=mode, status="running").order_by(
+            ApiFetchRun.id.desc()).first() or run
         run.status = "failed"
         run.error = str(exc)[:500]
-        run.cursor_json = {"mode": mode, "pages": 0}
-        result = {"run_id": run.id, "ok": False, "error": run.error,
-                  "window_since": since, "window_before": before}
+        run.cursor_json = {"mode": mode, "pages": 0, "stop_reason": "exception"}
+        result = {"run_id": run.id, "ok": False, "status": "failed",
+                  "reason": str(exc)[:500], "error": run.error,
+                  "window_since": since, "window_before": before, "fetched_count": 0}
     finally:
         run.finished_at = datetime.utcnow()
         db.commit()
@@ -296,9 +388,9 @@ async def backfill(db: Session, conn: ApiConnection, *, days: Optional[int] = No
         else:
             summary["ok"] = False
             summary["errors"].append(res.get("error") or "分片拉取失败")
+    # V4.160：回填重算同样不得默认回退 CJ；模板无效直接失败。
     summary["void_recalculated"] = advertiser_ingest.recalc_all_voids(
-        db, connection_id=conn.id,
-        template_id=conn.template_code or advertiser_ingest.CJ_TEMPLATE_ID)
+        db, connection_id=conn.id, template_id=_validate_template(db, conn))
     _set_state(db, f"adv_backfill_{conn.id}", end.isoformat())
     db.commit()
     return summary

@@ -4443,63 +4443,24 @@ async def api_advertiser_connection_test(body: ApiTestIn, db: Session = Depends(
 @router.post("/advertiser-data/connections/{cid}/fetch")
 async def api_advertiser_fetch(cid: int, body: ApiTestIn, db: Session = Depends(get_db),
                                user: User = Depends(require_roles(*CAN_EDIT))):
-    """V4.132 / P1-B：手动拉取 PublisherCommission 明细，按 api_field_map 幂等落库。"""
+    """V4.160：手动拉取复用 scheduler.execute_run / fetch_window 的完整翻页与状态判定。
+
+    V4.132 / P1-B 原实现自行只拉一页、按默认 CJ 落库、无条件 success；
+    本版保留 owner / 禁用 / Token 校验，其余交唯一链路，避免三入口行为分叉。
+    """
     _ad_gate()
     r = db.query(ApiConnection).filter_by(id=cid, owner_id=user.id).first()
     if not r:
         raise HTTPException(404, "连接不存在或无权拉取")
     if r.status == "disabled":
         raise HTTPException(400, "连接已禁用，无法拉取")
-    token = advertiser_api.decrypt_token(r.token_enc or "")
-    if not token:
+    if not advertiser_api.decrypt_token(r.token_enc or ""):
         raise HTTPException(400, "Token 解密失败，请重新填写")
     since, before = _test_window(body.since_event_date or "", body.before_event_date or "")
-    run = ApiFetchRun(
-        connection_id=cid, status="running", task_id=None, run_mode="manual",
-        window_from=datetime.strptime(since, "%Y-%m-%dT%H:%M:%SZ"),
-        window_to=datetime.strptime(before, "%Y-%m-%dT%H:%M:%SZ"),
-        started_at=datetime.utcnow())
-    db.add(run)
-    # V4.133：拉取也是一次真实 API 请求，刷新同步时间（不影响配置更新时间）
-    r.last_sync_at = datetime.utcnow()
+    r.last_sync_at = datetime.utcnow()  # V4.133：拉取刷新同步时间，不影响配置更新时间
     db.commit()
-    db.refresh(run)
-
-    result = await advertiser_api.test_connection(
-        template_code=r.template_code or "", endpoint=r.endpoint or "", token=token,
-        cid=r.cid or "", since_event_date=since, before_event_date=before,
-        full_records=True)
-    if not result.get("ok"):
-        run.status = "failed"
-        run.error = (result.get("error") or "上游请求失败")[:500]
-        run.finished_at = datetime.utcnow()
-        db.commit()
-        return {"run_id": run.id, "ok": False, "error": run.error,
-                "window_since": since, "window_before": before, "http_code": result.get("http_code", 0)}
-
-    records = result.get("all_records") or []
-    run.fetched_count = len(records)
-    try:
-        stats = advertiser_ingest.ingest_records(
-            db, records=records, connection_id=cid, run_id=run.id,
-            template_id=r.template_code or advertiser_ingest.CJ_TEMPLATE_ID)
-    except Exception as exc:
-        run.status = "failed"
-        run.error = str(exc)[:500]
-        run.finished_at = datetime.utcnow()
-        db.commit()
-        raise HTTPException(500, "明细落库失败：" + run.error)
-    run.status = "success"
-    run.inserted_count = stats["inserted"]
-    run.updated_count = stats["updated"]
-    run.cursor_json = {
-        "max_commission_id": result.get("max_commission_id") or "",
-        "payload_complete": bool(result.get("payload_complete")),
-    }
-    run.finished_at = datetime.utcnow()
-    db.commit()
-    return {"run_id": run.id, "ok": True, "window_since": since, "window_before": before,
-            "http_code": result.get("http_code", 0), **stats}
+    return await advertiser_scheduler.execute_run(
+        db, r, mode="manual", since=since, before=before)
 
 
 @router.get("/advertiser-data/fetch-runs")

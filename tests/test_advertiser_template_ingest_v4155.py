@@ -198,15 +198,24 @@ class TestSchedulerUsesConnectionTemplate(TemplateIngestBase):
 
 class TestStaticContract(unittest.TestCase):
     def test_no_ingest_call_relies_on_default_template(self):
-        """静态守约：路由与调度器的 ingest/recalc 调用都必须显式传 template_id。"""
+        """静态守约：业务入口不得依赖 ingest_records 默认 CJ 模板。
+
+        V4.160：手动 fetch 不再自行调 ingest_records，改为复用 execute_run/fetch_window；
+        因此守约改为「fetch 路由必须委托 execute_run」+「调度器按校验后的 template_id 落库」，
+        且业务入口不得出现 `or CJ_TEMPLATE_ID` 静默回退。
+        """
         routers_src = _read("backend/routers.py")
         sched_src = _read("backend/advertiser_scheduler.py")
-        # 路由 /fetch 的 ingest_records 调用块
         fetch_block = routers_src.split('api_advertiser_fetch')[1].split('@router.get')[0]
-        self.assertIn("template_id=r.template_code", fetch_block)
-        # scheduler 两处
-        self.assertIn("template_id=conn.template_code", sched_src)
-        self.assertGreaterEqual(sched_src.count("template_id=conn.template_code"), 2)
+        self.assertIn("advertiser_scheduler.execute_run(", fetch_block)
+        self.assertIn('mode="manual"', fetch_block)
+        self.assertNotIn("ingest_records(", fetch_block)
+        # 调度器以 _validate_template 校验后的 template_id 调用落库与重算（不得字面回退 CJ）
+        self.assertIn("template_id = _validate_template(db, conn)", sched_src)
+        self.assertIn("template_id=template_id)", sched_src)  # fetch_window 落库
+        self.assertIn("template_id=_validate_template(db, conn))", sched_src)  # 回填重算
+        self.assertNotIn("template_id=conn.template_code or advertiser_ingest.CJ_TEMPLATE_ID", sched_src)
+        self.assertNotIn("template_id=r.template_code or advertiser_ingest.CJ_TEMPLATE_ID", routers_src)
 
 
 if __name__ == "__main__":
