@@ -1574,6 +1574,16 @@ export interface ApiFetchResult {
   warnings?: string[]
 }
 
+// V4.161：历史覆盖标记（连接 + 模板 + 映射版本）
+export interface ApiBackfillCoverage {
+  complete: boolean
+  covered_since: string
+  covered_before: string
+  template_id: string
+  mapping_version: number
+  needs_repair?: boolean
+}
+
 // V4.134 / P1-C：历史回填汇总
 export interface ApiBackfillResult {
   connection_id: number
@@ -1642,6 +1652,12 @@ export const advertiserApi = {
     req<ApiBackfillResult>(`/api/advertiser-data/connections/${id}/backfill`, {
       method: 'POST', body: JSON.stringify(days ? { days } : {}),
     }),
+  // V4.161：历史覆盖标记（只读）与单连接幂等修复入口
+  backfillCoverage: (connectionId: number) =>
+    req<ApiBackfillCoverage>(`/api/advertiser-data/backfill-coverage?connection_id=${connectionId}`),
+  repairBackfill: (connectionId: number) =>
+    req<ApiBackfillResult>(`/api/advertiser-data/backfill-repair?connection_id=${connectionId}`,
+      { method: 'POST', body: '{}' }),
   // V4.134 / P2：调度概况、手动触发一轮到期扫描、运行记录
   schedulerInfo: () => req<ApiSchedulerInfo>('/api/advertiser-data/scheduler'),
   runSchedulerOnce: () => req<{ reason: string; checked: number; ran: number }>(

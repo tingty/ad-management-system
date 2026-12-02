@@ -17,6 +17,7 @@ CJ 限制 200 次 / 5 分钟，翻页之间留间隔（测试可把间隔置 0�
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from datetime import datetime, timedelta
 from typing import Optional
@@ -174,8 +175,70 @@ def _due(db: Session, conn: ApiConnection, sch: dict, now: datetime) -> bool:
 
 
 def _has_success_run(db: Session, conn_id: int) -> bool:
+    """V4.161：仅表示「有过成功同步」，不再当作历史覆盖证明（见 coverage）。"""
     return db.query(ApiFetchRun.id).filter_by(
         connection_id=conn_id, status="success").first() is not None
+
+
+# ---------------------------------------------------------------------------
+# V4.161：历史覆盖标记（连接 + 模板 + 映射版本，complete 才推进）
+# ---------------------------------------------------------------------------
+def _coverage_key(conn_id: int, template_id: str) -> str:
+    # SystemState.key 限 64 字符，模板码通常较短，取前 24 位避免超长。
+    return f"adv_backfill_v2_{conn_id}_{str(template_id)[:24]}"
+
+
+def _mapping_version(db: Session, template_id: str) -> int:
+    row = db.execute(
+        __import__("sqlalchemy").text(
+            "SELECT MAX(version) FROM api_field_map WHERE template_id=:t AND enabled=1"),
+        {"t": template_id}).first()
+    try:
+        return int(row[0]) if row and row[0] is not None else 1
+    except (TypeError, ValueError):
+        return 1
+
+
+def coverage_of(db: Session, conn_id: int, template_id: str) -> dict:
+    """读取该连接+模板的历史覆盖标记；不可证明完整覆盖时 complete=False。"""
+    raw = _state_value(db, _coverage_key(conn_id, template_id))
+    if not raw:
+        return {"complete": False, "covered_since": "", "covered_before": "",
+                "template_id": template_id, "mapping_version": 0}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("not a dict")
+    except (ValueError, TypeError):
+        return {"complete": False, "covered_since": "", "covered_before": "",
+                "template_id": template_id, "mapping_version": 0}
+    data.setdefault("complete", False)
+    data.setdefault("template_id", template_id)
+    return data
+
+
+def _mark_coverage(db: Session, conn: ApiConnection, template_id: str,
+                   *, since: str, before: str, complete: bool) -> dict:
+    """写入覆盖标记：完整成功才推进区间；失败/部分不覆盖，保留旧区间。"""
+    key = _coverage_key(conn.id, template_id)
+    old = coverage_of(db, conn.id, template_id)
+    if not complete:
+        # V4.161：失败不清空历史有效覆盖，但保留 needs_repair 提示供单连接修复。
+        data = dict(old)
+        data["complete"] = bool(old.get("complete"))
+        data["needs_repair"] = True
+        data["last_failed_before"] = before
+        _set_state(db, key, json.dumps(data, ensure_ascii=False, sort_keys=True))
+        return data
+    # 取并集：新回填区间与旧覆盖合并，映射版本变更时以新版本覆盖。
+    version = _mapping_version(db, template_id)
+    since_val = min([x for x in (old.get("covered_since"), since) if x] or [since])
+    before_val = max([x for x in (old.get("covered_before"), before) if x] or [before])
+    data = {"complete": True, "covered_since": since_val, "covered_before": before_val,
+            "template_id": template_id, "mapping_version": version,
+            "connection_id": conn.id, "needs_repair": False}
+    _set_state(db, key, json.dumps(data, ensure_ascii=False, sort_keys=True))
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -352,8 +415,12 @@ async def execute_run(db: Session, conn: ApiConnection, *, mode: str,
 # P1-C 历史回填
 # ---------------------------------------------------------------------------
 async def backfill(db: Session, conn: ApiConnection, *, days: Optional[int] = None,
-                   task_id: Optional[int] = None) -> dict:
-    """从起始日按 ≤31 天分片回填，最后跨批次重算取消单。重复执行幂等。"""
+                   task_id: Optional[int] = None, force: bool = False) -> dict:
+    """从起始日按 ≤31 天分片回填，最后跨批次重算取消单。重复执行幂等。
+
+    V4.161：force=True 用于单连接修复入口——即使已有覆盖标记也强制重跑完整窗口；
+    幂等靠 external_id 去重，不会重复计佣。
+    """
     sch = schedule_of(conn)
     try:
         total_days = int(days or sch["backfill_days"])
@@ -371,6 +438,7 @@ async def backfill(db: Session, conn: ApiConnection, *, days: Optional[int] = No
         slices.append((piece_start, nxt))
         cursor = nxt
 
+    template_id = _validate_template(db, conn)
     summary = {"connection_id": conn.id, "days": total_days, "slices": len(slices),
                "ok": True, "fetched": 0, "inserted": 0, "updated": 0,
                "void_recalculated": 0, "runs": [], "errors": []}
@@ -379,6 +447,7 @@ async def backfill(db: Session, conn: ApiConnection, *, days: Optional[int] = No
             db, conn, mode="backfill", task_id=task_id,
             since=_window_text(piece_start), before=_window_text(piece_end))
         summary["runs"].append({"run_id": res["run_id"], "ok": res["ok"],
+                                "status": res.get("status", ""),
                                 "window_since": res["window_since"],
                                 "window_before": res["window_before"]})
         if res["ok"]:
@@ -387,11 +456,19 @@ async def backfill(db: Session, conn: ApiConnection, *, days: Optional[int] = No
             summary["updated"] += int(res.get("updated") or 0)
         else:
             summary["ok"] = False
-            summary["errors"].append(res.get("error") or "分片拉取失败")
-    # V4.160：回填重算同样不得默认回退 CJ；模板无效直接失败。
+            summary["errors"].append(
+                f"{res.get('window_since', '')}: {res.get('reason') or res.get('error') or '分片拉取失败'}")
+    # V4.161：只有所有分片完整成功才推进覆盖水位；失败/部分成功不写完成标记。
     summary["void_recalculated"] = advertiser_ingest.recalc_all_voids(
-        db, connection_id=conn.id, template_id=_validate_template(db, conn))
-    _set_state(db, f"adv_backfill_{conn.id}", end.isoformat())
+        db, connection_id=conn.id, template_id=template_id)
+    coverage = _mark_coverage(
+        db, conn, template_id, since=_window_text(start), before=_window_text(end),
+        complete=bool(summary["ok"]))
+    summary["coverage"] = coverage
+    summary["force"] = bool(force)
+    if summary["ok"]:
+        # 旧标记仅作兼容展示，不再是覆盖依据（覆盖以 coverage 为准）。
+        _set_state(db, f"adv_backfill_{conn.id}", end.isoformat())
     db.commit()
     return summary
 
@@ -419,7 +496,13 @@ async def run_due(reason: str = "scheduler") -> dict:
                     continue
                 try:
                     task = upsert_task(db, conn, sch)
-                    if auto_backfill_enabled() and not _has_success_run(db, conn.id):
+                    # V4.161：旧「有过 success」不再代表历史已覆盖；按连接+模板+
+                    # 映射版本的 coverage 判断，无法证明覆盖区间时触发完整回填。
+                    cov = coverage_of(db, conn.id, str(conn.template_code or ""))
+                    need_backfill = (not cov.get("complete")) or bool(cov.get("needs_repair")) \
+                        or int(cov.get("mapping_version") or 0) < _mapping_version(
+                            db, str(conn.template_code or ""))
+                    if auto_backfill_enabled() and need_backfill:
                         bf = await backfill(
                             db, conn, days=sch["backfill_days"], task_id=task.id)
                         summary["runs"].append({"connection_id": conn.id,

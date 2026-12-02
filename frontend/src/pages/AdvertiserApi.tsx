@@ -20,7 +20,7 @@
  * 只改动本页面与 API 封装，不影响任何现有模块布局与功能。
  */
 import { useCallback, useEffect, useState } from 'react'
-import { advertiserApi, ApiConnection, ApiFetchRun, ApiSchedule, ApiTemplate, ApiTestResult } from '../api'
+import { advertiserApi, ApiBackfillCoverage, ApiConnection, ApiFetchRun, ApiSchedule, ApiTemplate, ApiTestResult } from '../api'
 import { beijingToday, fmtBeijing } from '../datetime'
 
 type Msg = { kind: 'ok' | 'err'; text: string }
@@ -125,6 +125,9 @@ export default function AdvertiserApi() {
   const [fetchingId, setFetchingId] = useState<number | null>(null)
   // V4.134：历史回填与运行记录（只在设置弹窗内展示，不动列表布局）
   const [backfillingId, setBackfillingId] = useState<number | null>(null)
+  // V4.161：历史覆盖标记只读展示 + 单连接幂等修复入口
+  const [coverage, setCoverage] = useState<ApiBackfillCoverage | null>(null)
+  const [repairingId, setRepairingId] = useState<number | null>(null)
   const [runs, setRuns] = useState<ApiFetchRun[]>([])
   const [showRuns, setShowRuns] = useState(false)
   const [hover, setHover] = useState<{ id: number; x: number; y: number } | null>(null)
@@ -243,7 +246,9 @@ export default function AdvertiserApi() {
     setSettingsId(c.id)
     setSettings({ ...DEFAULT_SCHEDULE, ...(c.schedule || {}) })
     setBackfillingId(null); setShowRuns(false); setRuns([])
+    setCoverage(null); setRepairingId(null)
     void loadRuns(c.id)
+    void advertiserApi.backfillCoverage(c.id).then(setCoverage).catch(() => setCoverage(null))
   }
 
   async function loadRuns(id: number) {
@@ -315,6 +320,23 @@ export default function AdvertiserApi() {
     } catch (e: any) {
       setMsg({ kind: 'err', text: e?.message || '历史回填失败' })
     } finally { setBackfillingId(null) }
+  }
+
+  async function repairBackfillNow() {
+    if (settingsId === null) return
+    const id = settingsId
+    setRepairingId(id); setMsg(null)
+    try {
+      const r = await advertiserApi.repairBackfill(id)
+      const errs = r.errors?.length ? ` · 失败 ${r.errors.length} 片：${r.errors[0]}` : ''
+      setMsg(r.ok
+        ? { kind: 'ok', text: `覆盖修复完成：${r.slices} 片 / ${r.days} 天，拉取 ${r.fetched} 条${errs}` }
+        : { kind: 'err', text: `覆盖修复未完成：${errs || '存在失败分片，详见运行记录'}` })
+      setCoverage(await advertiserApi.backfillCoverage(id))
+      await loadRuns(id)
+    } catch (e: any) {
+      setMsg({ kind: 'err', text: e?.message || '覆盖修复失败' })
+    } finally { setRepairingId(null) }
   }
 
   async function startTest(id: number, name: string, since = windowSince, before = windowBefore) {
@@ -760,6 +782,18 @@ export default function AdvertiserApi() {
                 setShowRuns(v => !v)
               }}>{showRuns ? '收起运行记录' : `运行记录（${runs.length}）`}</button>
               <span className="muted">回填按 ≤31 天分片，重复执行幂等</span>
+            </div>
+            {/* V4.161：只读覆盖标记，旧 success 不再代表历史已覆盖 */}
+            <p className="ad-modal-hint muted">
+              {coverage === null ? '历史覆盖：读取中…' : coverage.complete
+                ? `历史覆盖：${coverage.covered_since.slice(0, 10)} ~ ${coverage.covered_before.slice(0, 10)}（模板 ${coverage.template_id || '—'} · 映射 v${coverage.mapping_version || '—'}）${coverage.needs_repair ? ' · 最近一次回填异常，建议修复' : ''}`
+                : '历史覆盖：未确认（旧的成功同步不代表历史区间已覆盖，建议执行完整回填）'}
+            </p>
+            <div className="ad-run-head">
+              <button className="btn sm" disabled={repairingId !== null} onClick={() => void repairBackfillNow()}>
+                {repairingId !== null ? '修复中…' : '修复覆盖并重跑'}
+              </button>
+              <span className="muted">单连接幂等修复，不影响其他广告主水位</span>
             </div>
             {showRuns && (
               <div className="ad-run-log">

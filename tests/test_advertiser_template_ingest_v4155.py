@@ -212,8 +212,7 @@ class TestStaticContract(unittest.TestCase):
         self.assertNotIn("ingest_records(", fetch_block)
         # 调度器以 _validate_template 校验后的 template_id 调用落库与重算（不得字面回退 CJ）
         self.assertIn("template_id = _validate_template(db, conn)", sched_src)
-        self.assertIn("template_id=template_id)", sched_src)  # fetch_window 落库
-        self.assertIn("template_id=_validate_template(db, conn))", sched_src)  # 回填重算
+        self.assertGreaterEqual(sched_src.count("template_id=template_id)"), 2)  # fetch_window 落库 + 回填重算
         self.assertNotIn("template_id=conn.template_code or advertiser_ingest.CJ_TEMPLATE_ID", sched_src)
         self.assertNotIn("template_id=r.template_code or advertiser_ingest.CJ_TEMPLATE_ID", routers_src)
 

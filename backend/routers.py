@@ -4506,6 +4506,34 @@ async def api_advertiser_backfill(cid: int, body: Optional[ApiBackfillIn] = None
         db, r, days=(body.days if body else None), task_id=task.id)
 
 
+@router.get("/advertiser-data/backfill-coverage")
+async def api_advertiser_backfill_coverage(connection_id: int, db: Session = Depends(get_db),
+                                           _: User = Depends(require_roles(*ROLES))):
+    """V4.161：查看指定连接的历史回填覆盖标记（owner 隔离，只读）。"""
+    _ad_gate()
+    conn = db.query(ApiConnection).filter_by(id=connection_id, owner_id=_.id).first()
+    if not conn:
+        raise HTTPException(404, "连接不存在或无权查看")
+    return advertiser_scheduler.coverage_of(
+        db, conn.id, str(conn.template_code or ""))
+
+
+@router.post("/advertiser-data/backfill-repair")
+async def api_advertiser_backfill_repair(connection_id: int, db: Session = Depends(get_db),
+                                         _: User = Depends(require_roles(*CAN_EDIT))):
+    """V4.161：单连接幂等修复——清除旧无效 success 的覆盖假象并重跑完整回填。"""
+    _ad_gate()
+    conn = db.query(ApiConnection).filter_by(id=connection_id, owner_id=_.id).first()
+    if not conn:
+        raise HTTPException(404, "连接不存在或无权修复")
+    if conn.status == "disabled":
+        raise HTTPException(400, "连接已禁用，无法修复")
+    task = advertiser_scheduler.upsert_task(db, conn)
+    db.commit()
+    return await advertiser_scheduler.backfill(
+        db, conn, days=None, task_id=task.id, force=True)
+
+
 @router.get("/advertiser-data/scheduler")
 async def api_advertiser_scheduler_info(_: User = Depends(require_roles(*ROLES))):
     """V4.134 / P2：调度开关、后台协程状态与每个连接的任务概况。"""
