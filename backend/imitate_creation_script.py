@@ -173,6 +173,47 @@ def creation_model_gate(db: Session) -> list[dict]:
     return missing
 
 
+def advance_after_analysis(db, job) -> dict:
+    """V4.165/F05：分析完成后的统一推进入口，缓存命中与非缓存两路共用。
+
+    只校验创作前置并把任务置到 creation_pending；绝不进入视频提交 / 付费分支。
+    校验失败只标记 creation_unavailable 并写真实原因，绝不猜测或 Mock。
+    """
+    from models import SystemState
+    from creative_tasks import _now
+
+    req = job.request_json or {}
+    if not req.get("auto_pipeline"):
+        return {"ok": False, "reason": "非自动流水线任务，不需要推进"}
+    try:
+        gate = (db.query(SystemState)
+                .filter(SystemState.key == "imitate_creation_enabled").first())
+        if gate and str(gate.value) == "0":
+            raise RuntimeError("创作脚本模块已关闭")
+        sid = str((job.result_json or {}).get("analysis_script_id") or "")
+        if not sid:
+            raise RuntimeError("分析脚本未落库")
+        if not req.get("target_spec_id") and not str(req.get("target_platform") or "").strip():
+            raise RuntimeError("未选择媒体平台")
+        missing = creation_model_gate(db)
+        if missing:
+            raise RuntimeError("文案模型未就绪：" + ",".join(map(str, missing)))
+        job.stage, job.status = "creation_pending", "queued"
+        job.progress = 50
+        job.next_poll_at = _now()
+        job.result_json = {**(job.result_json or {}),
+                           "creation_status": "pending", "creation_cached": False}
+        job.updated_at = _now()
+        return {"ok": True}
+    except Exception as exc:
+        job.stage, job.status = "creation_unavailable", "needs_attention"
+        job.error_code = job.error_stage = "CREATION_UNAVAILABLE"
+        job.error_message = str(exc)[:500]
+        job.error_action = "请在「系统设置 → 大模型配置」完成文案模型测试后重试"
+        job.next_poll_at = None
+        return {"ok": False, "reason": str(exc)[:500]}
+
+
 # ---------------------------------------------------------------------------
 # C1–C8 归一化：模型只负责创作表达，规格/合规/幂等字段由代码冻结
 # ---------------------------------------------------------------------------

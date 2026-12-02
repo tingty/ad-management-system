@@ -22,6 +22,8 @@ class TestImitateUiV4154(unittest.TestCase):
         cls.css = _read("frontend/src/styles.css")
         cls.video = _read("backend/imitate_video.py")
         cls.tasks = _read("backend/creative_tasks.py")
+        # V4.165/F05：自动推进逻辑抽到共享函数，旧约束改指向新位置（不删用例）。
+        cls.creation = _read("backend/imitate_creation_script.py")
 
     def test_01_source_toggle_and_defaults(self):
         # V4.157 / 需求1：来源二选一从分段按钮改为单选按钮（默认视频链接）。
@@ -52,13 +54,16 @@ class TestImitateUiV4154(unittest.TestCase):
     def test_04_auto_pipeline_contract(self):
         self.assertIn('"auto_pipeline": bool(opt.get("auto_pipeline"))', self.video)
         self.assertIn('(job.request_json or {}).get("auto_pipeline")', self.tasks)
-        self.assertIn('"creation_pending", "queued"', self.tasks)
+        self.assertIn("ics.advance_after_analysis(db, job)", self.tasks)
+        self.assertIn('"creation_pending", "queued"', self.creation)
         self.assertIn("awaiting_confirm", self.tasks)
 
     def test_05_no_paid_fields_in_auto_pipeline(self):
-        # 自动流水线只在分析/创作脚本分支推进，不设置任何 provider 计费字段
-        block = self.tasks[self.tasks.index("V4.154：一次提交的全自动流水线"):]
-        block = block[:block.index("job.updated_at = _now()")]
+        # 自动流水线只在分析/创作脚本分支推进，不设置任何 provider 计费字段。
+        # V4.165：推进函数搬进 imitate_creation_script，守约同步指向新位置。
+        start = self.creation.index("def advance_after_analysis")
+        end = self.creation.index("\ndef ", start + 10)
+        block = self.creation[start:end]
         for banned in ("submit_job", "provider_config_id", "provider_task_id"):
             self.assertNotIn(banned, block)
 

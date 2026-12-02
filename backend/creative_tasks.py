@@ -652,38 +652,11 @@ async def _drive(db: Session, job: GenerationJob) -> None:
             job.error_message = str(result.get("reason") or "分析不可用")[:500]
             job.error_action = "请先在「系统设置 → 大模型配置」完成 analysis 用途测试并通过后重试"
 
-        # V4.154：一次提交的全自动流水线。分析成功后若任务带 auto_pipeline 标记，
-        # 校验创作前置（分析脚本 + 规格 + 文案模型门）后立即推进到 creation_pending，
-        # 由 worker 同一条租约链路继续生成 C1–C8，最终停在 awaiting_confirm 等用户确认。
-        # 校验不通过只标记 creation_unavailable，绝不进入任何视频提交/付费分支。
+        # V4.165/F05：缓存命中与非缓存两路共用同一推进函数，避免缓存命中后断流。
+        # 该函数只校验创作前置并置 creation_pending，绝不进入视频提交 / 付费分支。
         if (result.get("status") == "ok" and (job.request_json or {}).get("auto_pipeline")):
-            try:
-                import imitate_creation_script as ics
-                from models import SystemState
-                _gate = (db.query(SystemState)
-                         .filter(SystemState.key == "imitate_creation_enabled").first())
-                if _gate and str(_gate.value) == "0":
-                    raise RuntimeError("创作脚本模块已关闭")
-                req = dict(job.request_json or {})
-                sid = str((job.result_json or {}).get("analysis_script_id") or "")
-                if not sid:
-                    raise RuntimeError("分析脚本未落库")
-                if not req.get("target_spec_id") and not str(req.get("target_platform") or "").strip():
-                    raise RuntimeError("未选择媒体平台")
-                missing = ics.creation_model_gate(db)
-                if missing:
-                    raise RuntimeError("文案模型未就绪：" + ",".join(map(str, missing)))
-                job.stage, job.status = "creation_pending", "queued"
-                job.progress = 50
-                job.next_poll_at = _now()
-                job.result_json = {**(job.result_json or {}),
-                                   "creation_status": "pending", "creation_cached": False}
-            except Exception as exc:
-                job.stage, job.status = "creation_unavailable", "needs_attention"
-                job.error_code, job.error_stage = "CREATION_UNAVAILABLE", "creation"
-                job.error_message = str(exc)[:500]
-                job.error_action = "请在「系统设置 → 大模型配置」完成文案模型测试后重试"
-                job.next_poll_at = None
+            import imitate_creation_script as ics
+            ics.advance_after_analysis(db, job)
         else:
             job.next_poll_at = None   # 非自动任务停在本阶段，禁止空转轮询
         job.updated_at = _now()
@@ -735,7 +708,8 @@ async def _drive(db: Session, job: GenerationJob) -> None:
         job.provider_request_id = (sub.get("request_id") or "")[:200]
         job.attempts = int(job.attempts or 0)
         if sub["mode"] == "sync":
-            job.result_json = {"media": sub.get("media") or {}}
+            # V4.165/F07：合并写，保留分析/创作脚本 ID 与确认幂等键的溯源。
+            job.result_json = {**(job.result_json or {}), "media": sub.get("media") or {}}
             job.stage, job.status = "downloading", "running"
         else:
             # 供应商任务号在第一时间落库：重启后据此续查，绝不重新提交
@@ -785,7 +759,8 @@ async def _drive(db: Session, job: GenerationJob) -> None:
         job.evidence_json = r.get("evidence") or evidence
         job.last_provider_status = (r.get("status") or "")[:40] or job.last_provider_status
         if r["state"] == "succeeded":
-            job.result_json = {"media": r.get("media") or {}}
+            # V4.165/F07：合并写，避免归档后丢失脚本关联与确认记录。
+            job.result_json = {**(job.result_json or {}), "media": r.get("media") or {}}
             job.stage, job.status = "downloading", "running"
             job.next_poll_at = _now()
         elif r["state"] == "failed":
@@ -863,7 +838,10 @@ async def _drive(db: Session, job: GenerationJob) -> None:
             job.error_message = spec_check.get("note") or "成片不符合平台官方规格"
             job.error_action = ("原片已保留可预览下载；请按平台规格调整时长/比例后"
                                 "点「重新生成」（会产生新费用）。")
+        # V4.165/F07：保留脚本关联 / 确认幂等键，并把渲染终态写回 result_json。
         job.result_json = {
+            **(job.result_json or {}),
+            "render_status": ("done" if job.status == "succeeded" else "needs_attention"),
             "media": media,
             "assets": [{"asset_id": asset.asset_id, "url": f"/files/{asset.file}",
                         "caption": snap.get("product") or "", "kind": "video",
@@ -962,6 +940,8 @@ def _archive(db: Session, job: GenerationJob, saved: dict, snap: dict,
     # 交付包与合格计数据此区分，不静默混入可投放成品。
     # V4.94：画面文字复核违规的片子同样不冒充合格成品（原片仍可下载核对）。
     asset_status = "ok" if (v.get("ok", True) and not v.get("vision_fail")) else "noncompliant"
+    # V4.165/F07：成片资产同样保留任务 → 脚本 → 确认 → 渲染的溯源链。
+    res = job.result_json or {}
     asset = CreativeAsset(
         asset_id=_uid("asset_"), job_id=job.job_id, history_id=None,
         owner_id=job.owner_id, file=file, size="video",
@@ -971,7 +951,12 @@ def _archive(db: Session, job: GenerationJob, saved: dict, snap: dict,
                    "duration_sec": saved.get("duration_sec"),
                    "duration_source": saved.get("duration_source"),
                    "requested_duration": v.get("requested") or 0,
-                   "delivery_status": v.get("delivery_status") or "compliant"},
+                   "delivery_status": v.get("delivery_status") or "compliant",
+                   "analysis_script_id": res.get("analysis_script_id") or "",
+                   "creation_script_id": res.get("creation_script_id") or "",
+                   "idempotency_key": res.get("idempotency_key") or "",
+                   "creation_idempotency_key": res.get("creation_idempotency_key") or "",
+                   "render_status": res.get("render_status") or ""},
         created_at=_now(),
     )
     db.add(asset)

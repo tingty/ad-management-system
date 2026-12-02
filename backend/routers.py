@@ -4809,9 +4809,13 @@ async def api_imitate_create_job(body: dict,
     rights_ack = bool(body.get("rights_ack"))
     if not rights_ack:
         raise HTTPException(400, "请确认已获得该视频的使用授权（权利声明）")
-    job = imitate_video.create_task(
-        db, user, source_snapshot=snap,
-        options=body.get("options") or {}, rights_ack=rights_ack)
+    # V4.165/F04：规格快照由服务端校验冻结；未登记规格直接 422，不猜平台/比例。
+    try:
+        job = imitate_video.create_task(
+            db, user, source_snapshot=snap,
+            options=body.get("options") or {}, rights_ack=rights_ack)
+    except ValueError as e:
+        raise HTTPException(422, detail={"message": str(e), "blocked": "spec_invalid"})
     _audit(db, user, "imitate_job_create", job["job_id"],
            {"file_hash": snap.get("file_hash"), "source": snap.get("source")})
     return {"status": "ok", **job, "source": snap}
@@ -4859,15 +4863,19 @@ async def api_imitate_analyze(job_id: str,
             "models": missing, "blocked": "model_not_ready"})
     # 缓存命中：同 file_hash 已有 analyzed 脚本，直接挂到本任务，不重复调用模型
     req = job.request_json or {}
+    # V4.165/F05：缓存键纳入当前 analysis 模型版本，换模型不误用旧脚本。
     hit = ias.cached_script(db, getattr(user, "id", None),
-                            str(req.get("file_hash") or ""))
+                            str(req.get("file_hash") or ""), ias.current_analysis_model(db))
     if hit:
         job.stage, job.status = "analysis_ready", "queued"
         job.progress = 30
         job.result_json = {**(job.result_json or {}),
                            "analysis_script_id": hit.get("script_id"),
                            "analysis_cached": True}
-        job.next_poll_at = None
+        job.error_code = job.error_message = None
+        # V4.165/F05：缓存命中也必须走同一推进函数，否则停在 analysis_ready 无确认入口。
+        import imitate_creation_script as ics
+        ics.advance_after_analysis(db, job)
         db.commit()
         return {"status": "ok", "cached": True, **hit}
     # 交 worker 异步分析
@@ -4946,6 +4954,12 @@ async def api_imitate_create_script(job_id: str, body: dict,
         if not entry or entry.media != "video":
             raise HTTPException(422, detail={"message": "目标投放规格未在视频规格库登记",
                                              "blocked": "spec_not_registered", "spec_id": spec_id})
+        # V4.165/F04：创建时已冻结规格快照，后续创建/编辑/确认/出片不得换成另一版位。
+        frozen = str(req.get("target_spec_id") or "").strip()
+        if frozen and frozen != entry.spec_id:
+            raise HTTPException(422, detail={
+                "message": "目标规格与建单时冻结的规格不一致，请新建任务",
+                "blocked": "spec_conflict", "frozen_spec_id": frozen, "spec_id": entry.spec_id})
         req["target_spec_id"] = entry.spec_id
         req["target_platform"] = entry.platform
         req["target_ad_product"] = entry.ad_product

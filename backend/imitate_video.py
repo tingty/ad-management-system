@@ -173,12 +173,36 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
     owner = getattr(user, "id", None)
     job_id = _uid("imv_")
     snap = dict(source_snapshot or {})
+    # V4.165/F04：服务端按登记规格校验并冻结快照，不信任前端传入的平台 / 比例。
+    spec_snapshot: dict = {}
+    spec_id = str(opt.get("target_spec_id") or "").strip()
+    if spec_id:
+        from media_spec_library import entry_for_spec_id
+        entry = entry_for_spec_id(spec_id)
+        if not entry or entry.media != "video":
+            raise ValueError(f"目标投放规格未在视频规格库登记：{spec_id}")
+        spec_snapshot = {
+            "target_spec_id": entry.spec_id,
+            "target_platform": entry.platform,
+            "target_ad_product": entry.ad_product,
+            "target_aspect_ratio": (entry.aspect_ratios or [""])[0] or "",
+            "target_duration_min": entry.duration_min,
+            "target_duration_max": entry.duration_max,
+            "spec_verification": entry.verification,
+            "spec_version": "video/v1",
+        }
+    else:
+        platform = str(opt.get("target_platform") or "").strip()
+        if not platform:
+            raise ValueError("请选择目标投放平台与版位规格")
+        spec_snapshot = {"target_platform": platform[:64]}
     req = {
         **snap,
         "name": snap.get("name") or "模仿创作视频",
         "rights_ack": bool(rights_ack),      # 权利声明留痕（规格 §11.2）
-        "target_platform": (opt.get("target_platform") or "")[:64],
+        **spec_snapshot,
         "target_duration": opt.get("target_duration") or "",
+        "target_duration_sec": opt.get("target_duration_sec") or "",
         "structure_fidelity": (opt.get("structure_fidelity") or "medium")[:16],
         "language": (opt.get("language") or "")[:32],
         # V4.154：一次提交后自动串联「分析 → 创作脚本 → 待确认」。
@@ -302,15 +326,19 @@ def list_tasks(db: Session, user: User) -> list[dict]:
                 wanted.setdefault(str(sid), []).append((view, key))
     if wanted:
         try:
-            rows = (db.query(ImitateAnalysisScript)
-                    .filter(ImitateAnalysisScript.script_id.in_(list(wanted))).all())
+            q = (db.query(ImitateAnalysisScript)
+                 .filter(ImitateAnalysisScript.script_id.in_(list(wanted))))
+            if getattr(user, "id", None) is not None:
+                q = q.filter(ImitateAnalysisScript.owner_id == user.id)
+            rows = q.all()
             by_sid = {r.script_id: r for r in rows}
             for sid, targets in wanted.items():
                 row = by_sid.get(sid)
                 if not row:
                     continue
-                payload = row.creation_json if "creation_script_json" in targets[0][1] else row.script_json
+                # V4.165/F06：逐个 view/key 独立取源，不能用 targets[0][1] 决定整行。
                 for view, key in targets:
+                    payload = row.script_json if key == "analysis_script_json" else row.creation_json
                     view[key] = (payload or {}).get("script_json") if isinstance(payload, dict) else None
         except Exception:
             pass  # 脚本读取失败不影响任务列表主体

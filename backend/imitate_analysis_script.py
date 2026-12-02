@@ -149,6 +149,11 @@ def _normalize_script(data: dict) -> dict:
 # ---------------------------------------------------------------------------
 # 缓存：同 owner + file_hash + analyzed 命中即复用（换模型不误用旧脚本）
 # ---------------------------------------------------------------------------
+def current_analysis_model(db) -> str:
+    """V4.165/F05：当前 analysis 用途模型名，缓存命中路径据此纳入版本校验。"""
+    return str((_vision_model_cfg(db) or {}).get("model") or "")
+
+
 def cached_script(db: Session, owner_id: int | None, file_hash: str,
                   model: str = "") -> Optional[dict]:
     if not file_hash:
