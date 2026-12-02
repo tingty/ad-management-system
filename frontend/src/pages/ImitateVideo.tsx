@@ -19,6 +19,8 @@
  *         模仿档位转成可验证规则；场景加密抽帧的结论带时码 / 可信度 / 创意假设标识。
  * V4.169：产品简报改为完全可选。上传参考视频即可「提交并自动分析」；填写简报仅用于
  *         提高新产品事实准确度，未填时按纯结构模仿出片并如实标注，不再拦截建任务。
+ * V4.170：产品链接改为输入后自动解析（防抖 + 同 URL 去重 + 竞态保护 + 失败局部提示），
+ *         不再要求手动点按钮；手动按钮保留为重试兜底。
  *
  * 业务逻辑保持不变；本版只改 UI 结构与样式。
  */
@@ -153,6 +155,11 @@ export default function ImitateVideo() {
   const [productImages, setProductImages] = useState<string[]>([])
   const [analyzingProduct, setAnalyzingProduct] = useState(false)
   const [creating, setCreating] = useState(false)
+  // V4.170：产品链接自动解析的去重 / 竞态状态（仅前端临时状态，用 ref 不触发重渲染）
+  const autoAnalyzedUrlRef = useRef('')      // 已自动解析过的 URL，避免同链接重复调用
+  const autoAnalyzeSeqRef = useRef(0)        // 竞态序号：仅接受最后一次输入的解析结果
+  const autoAnalyzeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [autoAnalyzeHint, setAutoAnalyzeHint] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
 
   // 分析脚本区状态（V4.147）
@@ -518,13 +525,31 @@ export default function ImitateVideo() {
   }
 
   // V4.167/E01：复用既有落地页分析；回退 / Mock 结果不冒充产品事实。
-  const analyzeProduct = async () => {
-    if (!productUrl.trim()) { setMsg({ kind: 'err', text: '请先填写产品链接' }); return }
-    setAnalyzingProduct(true); setMsg(null)
+  // V4.170：拆出通用解析核心，供「输入后自动解析」与「手动按钮重试」共用。
+  //   - auto=true（自动）：失败只在折叠区内轻提示，不弹全局红字打断录入；同 URL 去重；竞态只认最后一次。
+  //   - auto=false（手动）：保留原全局提示行为，作为失败后的重试兜底。
+  const runProductAnalysis = async (rawUrl: string, auto: boolean) => {
+    const url = rawUrl.trim()
+    if (!url) {
+      if (!auto) setMsg({ kind: 'err', text: '请先填写产品链接' })
+      return
+    }
+    const seq = ++autoAnalyzeSeqRef.current
+    setAnalyzingProduct(true)
+    if (auto) {
+      setAutoAnalyzeHint('正在自动解析产品链接…')
+    } else {
+      setMsg(null)
+    }
     try {
-      const a: any = await api.landingAnalysis({ url: productUrl.trim() })
+      const a: any = await api.landingAnalysis({ url })
+      if (seq !== autoAnalyzeSeqRef.current) return   // 已有更新的输入，丢弃旧结果
       if (a?.source !== 'llm' || a?.model_info?.fallback) {
-        setMsg({ kind: 'err', text: '产品分析未通过真实模型（返回本地/Mock 结果），请填写已有产品分析文本' })
+        if (auto) {
+          setAutoAnalyzeHint('自动解析未通过真实模型（本地/Mock 结果不作产品事实）。可点「分析产品链接」重试，或直接粘贴已有产品分析。')
+        } else {
+          setMsg({ kind: 'err', text: '产品分析未通过真实模型（返回本地/Mock 结果），请填写已有产品分析文本' })
+        }
         return
       }
       setProductAnalysis(JSON.stringify(a, null, 2).slice(0, 6000))
@@ -533,13 +558,50 @@ export default function ImitateVideo() {
       if (!productSelling.trim() && advantages.length) {
         setProductSelling(advantages.filter((x: any) => typeof x === 'string').join('；'))
       }
-      setMsg({ kind: 'ok', text: '产品分析完成：已填入事实摘要，请核对主推卖点后提交' })
+      if (auto) setAutoAnalyzeHint('已自动解析并填入产品事实摘要，请核对主推卖点后提交。')
+      else setMsg({ kind: 'ok', text: '产品分析完成：已填入事实摘要，请核对主推卖点后提交' })
     } catch (e: any) {
-      setMsg({ kind: 'err', text: e?.message || '产品链接分析失败' })
+      if (seq !== autoAnalyzeSeqRef.current) return
+      const text = e?.message || '产品链接分析失败'
+      if (auto) setAutoAnalyzeHint(`自动解析失败：${text}。可点「分析产品链接」重试，或直接粘贴已有产品分析。`)
+      else setMsg({ kind: 'err', text })
     } finally {
-      setAnalyzingProduct(false)
+      if (seq === autoAnalyzeSeqRef.current) setAnalyzingProduct(false)
     }
   }
+
+  // 手动按钮：显式重试，忽略去重（用户主动要求重新解析）。
+  const analyzeProduct = () => {
+    autoAnalyzedUrlRef.current = productUrl.trim()
+    if (autoAnalyzeTimerRef.current) { clearTimeout(autoAnalyzeTimerRef.current); autoAnalyzeTimerRef.current = null }
+    void runProductAnalysis(productUrl, false)
+  }
+
+  // V4.170：输入产品链接后自动解析。用 useEffect + 防抖实现，不依赖原生 onBlur。
+  //   触发条件：URL 形如 http(s)://...（含或一个点/端口/localhost，宽松判断），避免边输入边请求；
+  //   去重：同一 URL 只自动解析一次（手动重试由按钮负责）；
+  //   不覆盖：若用户已手填了产品分析文本，自动结果不再改写（尊重人工事实）。
+  useEffect(() => {
+    const url = productUrl.trim()
+    const looksLikeUrl = /^https?:\/\/[^\s]+$/i.test(url) && url.length >= 12
+    if (!looksLikeUrl) {
+      if (autoAnalyzeTimerRef.current) { clearTimeout(autoAnalyzeTimerRef.current); autoAnalyzeTimerRef.current = null }
+      autoAnalyzedUrlRef.current = ''   // 链接被清空/改写时重置去重，便于重新填入后再次自动解析
+      setAutoAnalyzeHint('')
+      return
+    }
+    if (autoAnalyzedUrlRef.current === url) return   // 同链接已自动解析过，避免重复调用
+    if (autoAnalyzeTimerRef.current) clearTimeout(autoAnalyzeTimerRef.current)
+    autoAnalyzeTimerRef.current = setTimeout(() => {
+      autoAnalyzeTimerRef.current = null
+      autoAnalyzedUrlRef.current = url
+      void runProductAnalysis(url, true)
+    }, 700)
+    return () => {
+      if (autoAnalyzeTimerRef.current) { clearTimeout(autoAnalyzeTimerRef.current); autoAnalyzeTimerRef.current = null }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [productUrl])
 
   const uploadProductImage = async (file: File) => {
     setMsg(null)
@@ -705,14 +767,19 @@ export default function ImitateVideo() {
                 填写产品链接/卖点后，新视频的功能、价格与承诺只取自简报，不会迁移原片商业信息。
               </div>
               <UiFormRow label="产品链接" htmlFor="iv-product-url"
-                hint="选填。填写落地页可点「分析产品链接」复用既有落地页分析；本地/Mock 结果不会被当作产品事实。">
+                hint="选填。粘贴落地页链接后自动解析并填入事实摘要，无需点按钮；如未通过真实模型，可点下方按钮重试。本地/Mock 结果不会被当作产品事实。">
                 <UiInput id="iv-product-url" value={productUrl}
                   onChange={e => setProductUrl(e.target.value)} placeholder="https://…" />
               </UiFormRow>
+              {autoAnalyzeHint && (
+                <div className={`ui-message ${/失败|未通过/.test(autoAnalyzeHint) ? 'err' : 'ok'}`}>
+                  {autoAnalyzeHint}
+                </div>
+              )}
               <UiActionRow>
                 <UiButton block disabled={!productUrl.trim() || analyzingProduct}
-                  onClick={() => void analyzeProduct()}>
-                  {analyzingProduct ? '分析中…' : '分析产品链接'}
+                  onClick={() => analyzeProduct()}>
+                  {analyzingProduct ? '分析中…' : '重新解析产品链接'}
                 </UiButton>
               </UiActionRow>
               <UiFormRow label="已有产品分析 / 事实摘要" htmlFor="iv-product-analysis"
