@@ -161,7 +161,8 @@ class TestR06UnifiedGate(unittest.TestCase):
     def test_confirm_and_render_share_gate(self):
         src = _read("backend/imitate_creation_script.py")
         self.assertIn("validate_ready_to_render", src)
-        self.assertIn("check_duration=False", src)  # 本批不强制时长，提交二 R04 启用
+        # V4.173/R04：确认闸门已从建单冻结值强制目标时长，check_duration 开关保留默认 True。
+        self.assertIn("target_duration_sec=", src)
         render = _read("backend/imitate_render.py")
         self.assertNotIn('brief_declared == "user_provided"', render)
 

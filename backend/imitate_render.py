@@ -99,17 +99,21 @@ def build_render_snapshot(db: Session, job) -> dict:
     has_explicit_tc = bool(shots) and all(
         s.get("tc_start") not in (None, "") and s.get("tc_end") not in (None, "")
         for s in shots if s.get("keep") is not False)
+    from imitate_creative_brief import parse_timecode
     timeline: list[dict] = []
     for i, s in enumerate(shots, start=1):
         if s.get("keep") is False:
             continue
         try:
-            start = float(s.get("tc_start") if s.get("tc_start") not in (None, "") else i - 1)
-            end = float(s.get("tc_end") if s.get("tc_end") not in (None, "")
-                        else start + float(s.get("duration") or 0))
-            dur = float(s.get("duration") or (end - start))
+            # V4.173/R05：共享时码解析，兼容数值秒 / MM:SS.mmm / HH:MM:SS.mmm，拒 NaN/Infinity。
+            start = parse_timecode(s.get("tc_start") if s.get("tc_start") not in (None, "") else i - 1)
+            if s.get("tc_end") not in (None, ""):
+                end = parse_timecode(s.get("tc_end"))
+            else:
+                end = start + parse_timecode(s.get("duration") or 0)
+            dur = parse_timecode(s.get("duration")) if s.get("duration") not in (None, "") else (end - start)
         except (TypeError, ValueError):
-            return {"status": "blocked", "reason": f"第 {i} 镜时间轴不可解析，请修改脚本后重新确认"}
+            return {"status": "blocked", "reason": f"第 {i} 镜时间轴不可解析（支持秒或 MM:SS），请修改脚本后重新确认"}
         if dur <= 0 or end <= start:
             return {"status": "blocked", "reason": f"第 {i} 镜时长为空或时间轴倒挂，请修改脚本后重新确认"}
         if has_explicit_tc and timeline and start < timeline[-1]["end"]:

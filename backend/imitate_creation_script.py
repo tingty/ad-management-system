@@ -410,6 +410,8 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
     brief = normalize_product_brief(req.get("product_brief")) if "product_brief" in req else None
     plan = migration_plan(fidelity, brief, analysis)
     shots = _as_list(c3in.get("shots"))
+    # V4.173/R07：区分真实模型输出与回退补镜头——回退不作为"有效再创作"标成功。
+    shots_from_fallback = not bool(shots)
     if not shots:
         shots = _base_shots(analysis, fidelity)
     else:
@@ -439,6 +441,8 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
             "target_aspect": "", "target_size": "", "duration_min": None,
             "duration_max": None, "verification": "", "verification_label": "",
             "source_url": "", "note": "", "library_version": "",
+            # V4.173/R04：目标制作时长由建单冻结，代码写死，模型不能覆盖；不是 duration_max。
+            "target_duration_sec": req.get("target_duration_sec") or 0,
         }, spec),
         "C2": _merge_dict({
             "fidelity": fidelity,
@@ -496,6 +500,11 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
     out["C7"]["product_claim_boundary"] = plan["source_boundary"]
     out["C1"] = _merge_dict(out["C1"], spec)  # 规格由代码冻结，模型不能改写
     out["C7"]["blocking_issues"] = _compliance_issues(out, analysis, spec)
+    # V4.173/R07：如实标注镜头来源——fallback 表示模型未给可执行镜头、补了默认结构，
+    # 不作为"真实再创作成功"；确认区据此提示人工核对，不静默当成功交付。
+    out["C7"]["shots_source"] = "fallback" if shots_from_fallback else "model"
+    if shots_from_fallback:
+        out["C7"]["output_quality_note"] = "模型未给出可执行逐镜，已用原片结构回退补全；需人工核对后再确认"
     if brief is not None:
         for issue in product_claim_issues(out, brief, analysis):
             if issue not in out["C7"]["blocking_issues"]:
@@ -503,16 +512,22 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
     return {k: out[k] for k in C_KEYS}
 
 
-def validate_for_confirm(script: dict) -> list[str]:
-    """V4.172/R06：确认闸门改由共享 validate_ready_to_render 给出一致结论。
+def validate_for_confirm(script: dict, target_duration_sec: int = 0) -> list[str]:
+    """V4.172/R06 + V4.173/R04：确认闸门由共享 validate_ready_to_render 给出一致结论。
 
     保留 NO_COST_ESTIMATE（成本预估是本确认环节特有，不属于出片硬门），
-    其余无镜头 / 结构非法 / 档位规则统一走共享函数；产品简报不足不再阻断。
+    其余无镜头 / 无时长 / 结构非法 / 档位规则统一走共享函数；产品简报不足不再阻断。
+    target_duration_sec 由 confirm_creation_script 从建单冻结的 request_json 传入。
     """
-    from imitate_creative_brief import validate_ready_to_render
+    from imitate_creative_brief import validate_ready_to_render, validate_timeline
     if not isinstance(script, dict):
         return ["SCRIPT_NOT_OBJECT"]
-    issues = validate_ready_to_render(script, check_duration=False)  # 本批不强制时长（提交二 R04 启用）
+    _dur = target_duration_sec or (script.get("C1") or {}).get("target_duration_sec") or 0
+    issues = validate_ready_to_render(script, target_duration_sec=_dur)
+    # V4.173/R05：确认前先做时码可解析/非正时长校验（合计一致性由出片精细校验负责），
+    # 避免 00:02.0 这类时码到 render 才 float 崩溃。
+    issues.extend(x for x in validate_timeline(script, _dur, strict_total=False)
+                  if x in ("TIMELINE_UNPARSABLE", "TIMELINE_NONPOSITIVE") or x.startswith(("TIMELINE_UNPARSABLE:", "TIMELINE_NONPOSITIVE:")))
     if isinstance(script, dict) and not ((script.get("C8") or {}).get("estimated_cost") or {}).get("amount"):
         issues.append("NO_COST_ESTIMATE")
     return issues
@@ -744,7 +759,8 @@ def confirm_creation_script(db: Session, job, *, fee_ack: bool = False) -> dict:
         return {"status": "blocked", "reason": "创作脚本不存在或无权访问"}
     payload = row.creation_json
     script = payload.get("script_json") or {}
-    issues = validate_for_confirm(script)
+    req = getattr(job, "request_json", None) or {}
+    issues = validate_for_confirm(script, target_duration_sec=req.get("target_duration_sec") or 0)
     if issues:
         return {"status": "blocked", "reason": "创作脚本未通过确认闸门：" + "、".join(issues[:5]),
                 "issues": issues}

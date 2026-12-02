@@ -159,6 +159,8 @@ export default function ImitateVideo() {
   const [targetSpecId, setTargetSpecId] = useState('')
   const [structureFidelity, setStructureFidelity] = useState('high')
   const [language, setLanguage] = useState('')   // 空值 = 跟随原片
+  // V4.173/R04：目标制作时长显式可见（默认 15 秒），与后端冻结值、出片 C1 同一字段。
+  const [targetDurationSec, setTargetDurationSec] = useState(15)
   // V4.167/E01：产品事实与创作方向独立于原片分析，缺省为空，缺事实时不建任务。
   const [productUrl, setProductUrl] = useState('')
   const [productAnalysis, setProductAnalysis] = useState('')
@@ -724,6 +726,7 @@ export default function ImitateVideo() {
           // 用户只需在脚本就绪后点「确认生成」。仅为任务标记，不触发付费分支。
           auto_pipeline: true,
           target_spec_id: targetSpecId,
+          target_duration_sec: targetDurationSec,   // V4.173/R04：显式目标时长，禁用 duration_max 冒充
           target_platform: spec?.platform || '',
           target_ad_product: spec?.ad_product || '',
           target_aspect_ratio: (spec?.aspect_ratios || [])[0] || '',
@@ -918,6 +921,7 @@ export default function ImitateVideo() {
             <UiActionRow>
               <UiButton block onClick={() => setSettingsOpen(v => !v)}>
                 {settingsOpen ? '收起设置' : '调整设置'} · 平台：{specLabel(specs.find(s => s.spec_id === targetSpecId))} ｜
+                时长：{targetDurationSec}s ｜
                 创意沿用程度：{structureFidelity === 'high' ? '逐镜保留' : structureFidelity === 'medium' ? '保留钩子/CTA' : '叙事骨架'} ｜
                 语言：{language.trim() || '跟随原片'}
               </UiButton>
@@ -950,6 +954,12 @@ export default function ImitateVideo() {
                       <option value="en">英文</option>
                       <option value="zh">中文</option>
                     </UiSelect>
+                  </UiFormRow>
+                  <UiFormRow label="目标制作时长（秒）" htmlFor="iv-duration"
+                    hint="默认 15 秒，须落在所选规格的时长区间内；这是新片目标，不取原片时长或平台上限。">
+                    <UiInput id="iv-duration" type="number" min={1} max={300}
+                      value={targetDurationSec}
+                      onChange={e => setTargetDurationSec(Math.max(1, Math.min(300, parseInt(e.target.value, 10) || 15)))} />
                   </UiFormRow>
                 </div>
               </div>

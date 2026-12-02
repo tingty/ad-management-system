@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 from typing import Optional
 
@@ -350,6 +351,87 @@ def resolve_creation_context(user_brief: Optional[dict] = None,
 # ---------------------------------------------------------------------------
 # V4.172 / R06：确认与出片共用的硬门（同一脚本 / 上下文给出一致结论）
 # ---------------------------------------------------------------------------
+def parse_timecode(value) -> float:
+    """V4.173/R05：统一时码解析——数值秒 / MM:SS.mmm / HH:MM:SS.mmm → 有限非负秒。
+
+    拒绝 NaN / Infinity / 负号 / 非法分段；无法解析抛 ValueError，由调用方给出可读原因。
+    """
+    if isinstance(value, bool):
+        raise ValueError("invalid_timecode_bool")
+    if isinstance(value, (int, float)):
+        sec = float(value)
+        if not math.isfinite(sec) or sec < 0:
+            raise ValueError("invalid_timecode_number")
+        return sec
+    s = str(value or "").strip()
+    if not s or re.search(r"nan|inf", s, re.I) or s.startswith("-"):
+        raise ValueError("invalid_timecode")
+    parts = s.split(":")
+    if len(parts) == 1:
+        sec = float(parts[0])
+    elif len(parts) == 2:
+        sec = int(parts[0]) * 60 + float(parts[1])
+    elif len(parts) == 3:
+        sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    else:
+        raise ValueError("invalid_timecode_parts")
+    if not math.isfinite(sec) or sec < 0:
+        raise ValueError("invalid_timecode_range")
+    return sec
+
+
+def validate_timeline(script: Optional[dict], target_duration_sec: int = 0,
+                      *, strict_total: bool = True) -> list[str]:
+    """V4.173/R05：逐镜时码/工期校验（确认与出片共用同一口径）。
+
+    校验：每镜可解析、时长>0、起点为 0、终点=目标、逐镜合计≈目标、无重叠/空隙。
+    返回 issues 列表；空表示通过。时码统一走 parse_timecode。
+    """
+    s = script if isinstance(script, dict) else {}
+    shots = [x for x in ((s.get("C3") or {}).get("shots") or [])
+             if isinstance(x, dict) and x.get("keep") is not False]
+    if not shots:
+        return ["NO_SHOTS"]
+    try:
+        target = int(target_duration_sec or (s.get("C1") or {}).get("target_duration_sec") or 0)
+    except (TypeError, ValueError):
+        target = 0
+    issues: list[str] = []
+    timeline: list[dict] = []
+    for i, sh in enumerate(shots, start=1):
+        try:
+            start = parse_timecode(sh.get("tc_start") if sh.get("tc_start") not in (None, "") else (
+                0 if i == 1 else timeline[-1]["end"]))
+            end = parse_timecode(sh.get("tc_end")) if sh.get("tc_end") not in (None, "") else (
+                start + parse_timecode(sh.get("duration") or 0))
+            dur = parse_timecode(sh.get("duration")) if sh.get("duration") not in (None, "") else (end - start)
+        except (TypeError, ValueError):
+            issues.append(f"TIMELINE_UNPARSABLE:{i}")
+            continue
+        if dur <= 0 or end <= start:
+            issues.append(f"TIMELINE_NONPOSITIVE:{i}")
+            continue
+        timeline.append({"start": start, "end": end, "duration": dur})
+    if len(timeline) < len(shots):
+        return issues
+    if timeline and abs(timeline[0]["start"] - 0) > 0.01:
+        issues.append("TIMELINE_START_NOT_ZERO")
+    if target > 0 and strict_total:
+        total = round(sum(x["duration"] for x in timeline), 3)
+        if abs(total - target) > 0.5:
+            issues.append("TIMELINE_TOTAL_MISMATCH")
+        if abs(timeline[-1]["end"] - target) > 0.5:
+            issues.append("TIMELINE_END_MISMATCH")
+    for prev, cur in zip(timeline, timeline[1:]):
+        if cur["start"] < prev["end"] - 0.01:
+            issues.append("TIMELINE_OVERLAP")
+            break
+        if cur["start"] > prev["end"] + 0.01:
+            issues.append("TIMELINE_GAP")
+            break
+    return issues
+
+
 def validate_ready_to_render(script: Optional[dict], *, confirmed: bool = True,
                              target_duration_sec: int = 0,
                              check_duration: bool = True) -> list[str]:

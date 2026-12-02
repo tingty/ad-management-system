@@ -245,6 +245,8 @@ class TestCreationFlow(unittest.TestCase):
                                       "meta_json": {"model": "text-real"}})
         job = SimpleNamespace(job_id="imv_v4148", owner_id=7, result_json={
             "analysis_script_id": "ias_v4148", "creation_script_id": "ias_v4148"},
+            # V4.173/R04：确认闸门要求建单冻结的目标时长，夹具补上真实场景字段。
+            request_json={"target_duration_sec": 15},
             provider_config_id=None, provider_task_id=None, next_poll_at=None)
         blocked = self.ics.confirm_creation_script(db, job, fee_ack=False)
         self.assertEqual(blocked["status"], "blocked")

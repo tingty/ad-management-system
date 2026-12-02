@@ -199,6 +199,24 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
     # V4.169：产品简报改为完全可选。V4.167 曾在建单时强制 require_brief，
     # 导致「上传参考视频 → 提交并自动分析」（本阶段不需要产品事实）被误拦 422。
     # 现在只做归一化冻结：填了就冻结并校验事实边界，没填则允许纯结构模仿并如实标注。
+    # V4.173/R04：目标制作时长必须显式、有限、为正整数；默认 15 秒，且不得用 duration_max 冒充。
+    try:
+        target_duration_sec = int(opt.get("target_duration_sec") or 15)
+    except (TypeError, ValueError):
+        target_duration_sec = 0
+    if target_duration_sec <= 0 or target_duration_sec > 300:
+        raise ValueError("目标制作时长须为 1–300 秒的整数")
+    # 规格登记了时长边界时，目标须落在区间内（不猜、不自动取上限）。
+    _dmin = spec_snapshot.get("target_duration_min")
+    _dmax = spec_snapshot.get("target_duration_max")
+    try:
+        if _dmin is not None and target_duration_sec < int(_dmin):
+            raise ValueError(f"目标时长 {target_duration_sec}s 低于规格下限 {_dmin}s")
+        if _dmax is not None and target_duration_sec > int(_dmax):
+            raise ValueError(f"目标时长 {target_duration_sec}s 超过规格上限 {_dmax}s")
+    except (TypeError, ValueError) as _e:
+        if str(_e).startswith("目标时长"):
+            raise
     from imitate_creative_brief import normalize_product_brief
     brief = normalize_product_brief(opt.get("product_brief"))
     creative_direction = str(opt.get("creative_direction") or "").strip()[:2000]
@@ -208,7 +226,7 @@ def create_task(db: Session, user: User, *, source_snapshot: dict,
         "rights_ack": bool(rights_ack),      # 权利声明留痕（规格 §11.2）
         **spec_snapshot,
         "target_duration": opt.get("target_duration") or "",
-        "target_duration_sec": opt.get("target_duration_sec") or "",
+        "target_duration_sec": target_duration_sec,   # V4.173/R04：校验后冻结，权威目标时长
         "structure_fidelity": (opt.get("structure_fidelity") or "medium")[:16],
         "language": (opt.get("language") or "")[:32],
         "product_brief": brief,
