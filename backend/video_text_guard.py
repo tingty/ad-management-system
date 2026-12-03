@@ -307,6 +307,12 @@ def _check_candidate(candidate: dict, policy: str, approved: list[str],
     if score > 72:
         if candidate.get("effect"):
             add("long_text_effect", "warn", "文字较长，但已标记为效果化处理，仅提示人工抽检")
+        elif candidate.get("kind") == "planning":
+            # V4.179：hook / cta 是「开场钩子意图 / 收口动作意图」，明确不作为上屏文字，
+            # 不受安全区字数约束。线上真实脚本的 hook 是 103 强度的动作描述却被当上屏文字
+            # 硬拦，导致已确认脚本无法出片。仅降为提示；onscreen / quoted 仍照常 block。
+            add("long_planning_text", "warn",
+                f"策划意图文案较长（强度 {score}），仅作动作/反差描述不上屏，请人工核对")
         else:
             add("too_long", "block", f"文字过长（强度 {score}），缩到安全区后通常无法看清")
 
