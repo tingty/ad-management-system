@@ -117,9 +117,10 @@ class TestReadinessV4176(unittest.TestCase):
         text, vision = out["items"][0], out["items"][1]
         self.assertEqual(c.id, text["config_id"])
         self.assertEqual(text["config_id"], vision["config_id"])
-        self.assertIn("视觉模型", vision["note"])
+        # V4.183：note 改为强调「图片输入能力」，并把视觉能力纳入 vision 的 ready 判定。
+        self.assertIn("图片输入能力", vision["note"])
         self.assertTrue(text["ready"])
-        self.assertTrue(vision["ready"])
+        self.assertTrue(vision["ready"], "qwen-plus 是视觉模型，应判就绪")
 
     def test_08_failed_test_marks_not_ready(self):
         self._cfg(last_test_ok=False, last_test_error="Invalid API-key")

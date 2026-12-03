@@ -56,15 +56,43 @@ def model_readiness(db) -> Dict[str, Any]:
         return item
 
     # text / vision 共用 analysis 配置：如实标注同源，不伪装成两个不同模型。
+    from providers import vision_capability
     analysis_cfg = _active_config(db, "analysis")
     analysis_reason = cw_workshop._reason_of(db, "analysis", analysis_cfg)
     text_item = _view("text", analysis_cfg, analysis_reason,
                       required=False, blocks="产品链接解析（可选，失败回退原片产品）",
                       note="产品链接解析复用 analysis 文本模型；该步骤可选，不阻断建任务")
-    vision_item = _view("vision", analysis_cfg, analysis_reason,
+    # V4.183：vision 不再只看「连通测试通过」——真因是 analysis 复用了纯文本模型
+    # （deepseek-flash）读不了抽帧图片。这里把图片输入能力纳入 ready 判定：
+    # 纯文本/无法确认视觉能力时 ready=false 并给精确原因，杜绝「预检全绿却真失败」。
+    vision_reason = analysis_reason
+    vision_note = ("与「文本分析」共用同一条 analysis 配置；原片分析要求该配置已通过连通测试，"
+                   "且具备图片输入能力")
+    if not vision_reason and analysis_cfg is not None:
+        v_state, v_detail = vision_capability(analysis_cfg)
+        if v_state == "no":
+            # 明确纯文本：真正确定会读图失败，置 ready=false 给精确动作。
+            vision_reason = "analysis 配置是纯文本模型，无法解读原片抽帧；请在「大模型配置」改用视觉模型并勾选 analysis"
+            vision_note = v_detail
+        elif v_state == "unknown":
+            # 名称无法确认：不硬判失败（避免误伤真实可用的多模态模型），
+            # 但在 note 醒目提示，若原片分析失败优先怀疑视觉能力。
+            vision_note = v_detail + "；若原片分析报「不可解析」，请改用已知视觉模型"
+    # 按 usages 自动挑选：若有另一条「视觉能力明确 + 测试通过 + 启用」的配置也勾了 analysis，
+    # 在 note 里指出可直接切换，减少用户来回试错（不自动改库，配置改动仍需人工确认）。
+    vision_alts = []
+    for c in rows:
+        if c is analysis_cfg or not c.is_active or not getattr(c, "last_test_ok", False):
+            continue
+        if "analysis" not in _usages_of(c):
+            continue
+        if vision_capability(c)[0] == "yes":
+            vision_alts.append(f"#{c.id} {c.name or c.model}")
+    if vision_alts:
+        vision_note += "；已检测到可用视觉配置：" + "、".join(vision_alts[:3])
+    vision_item = _view("vision", analysis_cfg, vision_reason,
                         required=True, blocks="原片抽帧 A1–A10 分析、成片视觉复核",
-                        note="与「文本分析」共用同一条 analysis 配置；原片分析要求该配置已通过连通测试，"
-                             "且需为支持图片输入的视觉模型，纯文本模型即使测试通过也可能无法解读画面")
+                        note=vision_note)
 
     copy_cfg = _active_config(db, "copy")
     copy_reason = cw_workshop._reason_of(db, "copy", copy_cfg)

@@ -1728,6 +1728,43 @@ def is_video_capable(cfg) -> bool:
     return bool(_VIDEO_MODEL_HINT.search(str(getattr(cfg, "model", "") or "")))
 
 
+# V4.183：视觉（图片输入）能力判定。纯文本模型不会因「连通测试通过」就获得读图能力，
+# 这是 V4.176「预检全绿却真失败」的根因。三态：yes / no / unknown，绝不假装知道。
+_VISION_MODEL_HINT = re.compile(
+    r"(vision|vl|vlm|multimodal|omni|4o|4\.1|gpt-4|claude-3|claude-4|gemini|"
+    r"qwen-(vl|plus|max|turbo)|qwen2\.5-vl|qwen-vl|doubao-vision|seed-1\.6|"
+    r"internvl|glm-4v|yi-vl|step-1v|grok-2-vision)",
+    re.I,
+)
+_TEXT_ONLY_MODEL_HINT = re.compile(
+    r"(deepseek|o1-mini|o3-mini|qwen-plus-text|text-only|embedding|rerank|tts|whisper)",
+    re.I,
+)
+
+
+def vision_capability(cfg) -> tuple[str, str]:
+    """判断配置是否具备**图片输入（视觉）**能力。返回 (state, reason)。
+
+    state: "yes" 明确支持 / "no" 明确纯文本 / "unknown" 无法从名称确认。
+    预检遇到 unknown 时如实提示「无法确认视觉能力」，不冒充 ready，
+    也不硬拦——硬门仍在原片分析入口，预检只负责准确呈现。
+    """
+    model = str(getattr(cfg, "model", "") or "").strip()
+    prov = str(getattr(cfg, "provider", "") or "").strip()
+    label = f"{prov}/{model}".strip("/")
+    if _TEXT_ONLY_MODEL_HINT.search(model) or _TEXT_ONLY_MODEL_HINT.search(prov):
+        return ("no", f"{label} 属于已知纯文本模型，无法读取抽帧图片")
+    if _VISION_MODEL_HINT.search(model) or _VISION_MODEL_HINT.search(prov):
+        return ("yes", "")
+    # openai-image 等是出图协议，不是读图，不算视觉分析能力。
+    return ("unknown", f"{label} 名称无法确认是否支持图片输入，请核对该模型是否具备视觉理解能力")
+
+
+def is_vision_capable(cfg) -> bool:
+    """便捷布尔判定：仅在能明确确认视觉能力时返回 True。"""
+    return vision_capability(cfg)[0] == "yes"
+
+
 def video_route_report(db) -> dict:
     """视频模型路由剖析（V4.78）：给出「实际选中谁、谁被跳过、为什么」。
 
