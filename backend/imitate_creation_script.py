@@ -962,3 +962,56 @@ def confirm_creation_script(db: Session, job, *, fee_ack: bool = False) -> dict:
     out = _write_creation_for_job(db, job, a_sid, script=script, meta=meta, status="confirmed")
     return {**out, "status": "ok", "idempotent": False, "idempotency_key": key,
             "cost_estimate": (script.get("C8") or {}).get("estimated_cost") or {}}
+
+
+# ---------------------------------------------------------------------------
+# V4.182：已确认脚本的出片前自动修复（不动幂等键，不重复扣费）
+# ---------------------------------------------------------------------------
+
+def repair_confirmed_script(db: Session, job) -> dict:
+    """V4.182：对「已确认」脚本做确定性修复并写回，供 render 失败时一键自动修复重出片。
+
+    红线：
+    * 只接受 meta.status=confirmed 的脚本；未确认不修。
+    * 只做 doctor 的确定性修复（时长/无证据数字句/可修文字），不改创意实质。
+    * **沿用原幂等键**：修复不得产生新 key，否则同一次确认会被当成新出片重复扣费。
+      因此写回时保留 meta.idempotency_key 与 C8.idempotency_key 原值。
+    * 内容类问题（needs_regenerate / block）不在此修：返回 needs_regenerate 指引重生成，
+      绝不静默放行红线。
+    """
+    rid = (job.result_json or {}).get("creation_script_id") or (job.result_json or {}).get("analysis_script_id")
+    row, legacy = _resolve_creation_source(db, job, str(rid or ""))
+    if not row or not row.creation_json:
+        return {"status": "blocked", "reason": "创作脚本不存在或无权访问"}
+    payload = row.creation_json
+    meta = dict(payload.get("meta_json") or {})
+    if str(meta.get("status") or "") != "confirmed" or not meta.get("idempotency_key"):
+        return {"status": "blocked", "reason": "脚本尚未确认或缺少幂等键，请先完成确认闸门"}
+    old_key = str(meta.get("idempotency_key"))
+    script = payload.get("script_json") or {}
+    req = getattr(job, "request_json", None) or {}
+    _target = int(req.get("target_duration_sec") or
+                  (script.get("C1") or {}).get("target_duration_sec") or 0)
+    from imitate_script_doctor import preflight_script, doctor_summary
+    _src_row = _analysis_row(db, job, str((job.result_json or {}).get("analysis_script_id") or ""))
+    _analysis = (_src_row.script_json if _src_row and _src_row.script_json else {})
+    doctor = preflight_script(script, analysis=_analysis, req=req, meta=payload.get("meta_json") or {},
+                              target_duration_sec=_target, regen_attempts=0)
+    if doctor["status"] in ("needs_regenerate", "blocked"):
+        return {"status": doctor["status"], "reason": "；".join(
+            f"{x['code']}：{x['reason']}" for x in doctor["issues"])[:300],
+            "retry_action": "regenerate", "issues": doctor["issues"]}
+    fixed_script = copy.deepcopy(doctor["script"])
+    # 红线：沿用原幂等键，不因修复变 key（避免重复计费）。
+    if isinstance(fixed_script.get("C8"), dict):
+        fixed_script["C8"]["idempotency_key"] = old_key
+    meta["idempotency_key"] = old_key
+    meta["script_doctor"] = doctor_summary(doctor)
+    meta["repair_count"] = int(meta.get("repair_count") or 0) + 1
+    meta["repaired_at"] = datetime.utcnow().isoformat() + "Z"
+    a_sid = str(getattr(row, "source_analysis_script_id", "") or
+                meta.get("analysis_script_id") or
+                (job.result_json or {}).get("analysis_script_id") or rid)
+    out = _write_creation_for_job(db, job, a_sid, script=fixed_script, meta=meta, status="confirmed")
+    return {**out, "status": "ok", "idempotency_key": old_key,
+            "fixed": [str(x.get("code") or "") for x in doctor["fixed"]]}

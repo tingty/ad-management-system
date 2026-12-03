@@ -219,7 +219,8 @@ class TestEndpointAndFeeSafety(unittest.TestCase):
         src = _read("backend/routers.py")
         self.assertIn('@router.post("/imitate-video/jobs/{job_id}/render")', src)
         start = src.index('@router.post("/imitate-video/jobs/{job_id}/render")')
-        block = src[start:start + 4000]
+        # V4.182：render 端点新增自动修复块，放宽窗口以覆盖原子占用断言。
+        block = src[start:start + 6000]
         self.assertIn("imitate_render.build_render_snapshot", block)
         self.assertIn('"blocked": "model_not_ready"', block)
         self.assertIn('"blocked": "render_blocked"', block)

@@ -493,20 +493,29 @@ export default function ImitateVideo() {
     }
   }
 
-  /** V4.164/F03：按后端真实闸门原因分类，不把 422/合规阻断统一说成模型配置问题。 */
+  /** V4.164/F03 + V4.182：按后端真实闸门原因与结构化 retry_action 分类，
+   *  不把自动修复失败/合规阻断统一说成「请修改脚本」（前端无时码编辑入口，做不到）。 */
   const renderErrorText = (e: any, confirmed = false): string => {
     const raw = String(e?.message || '出片未启动').replace(/^请求失败 \d+: /, '')
+    const detail = e?.detail && typeof e.detail === 'object' ? e.detail : {}
     const prefix = confirmed ? '脚本已确认，但' : ''
-    if (/model_not_ready|模型未就绪/.test(raw)) {
+    if (/model_not_ready|模型未就绪/.test(raw) || detail?.blocked === 'model_not_ready') {
       return `${prefix}视频模型未就绪：请在「系统设置 → 大模型配置」测试 video 用途后继续出片。`
     }
+    // V4.182：已尝试自动修复仍未解决的内容类问题，明确给用户可执行动作。
+    if (detail?.retry_action === 'regenerate' || /自动修复未能解决/.test(raw)) {
+      return `${prefix}自动修复未能解决脚本内容问题：${detail?.reason || raw}。请点阶段④「重试生成脚本」，系统会自动带上修正指令重新生成。`
+    }
+    if (detail?.retry_action === 'config') {
+      return `${prefix}配置未就绪：${raw}。请到「系统设置 → 大模型配置」检查后重试。`
+    }
     if (/render_blocked|合规闸门|未通过证据校验|未通过文字预检|没有可出片镜头|尚未通过确认闸门/.test(raw)) {
-      return `${prefix}出片闸门未通过：${raw}。请修改脚本后重新确认。`
+      return `${prefix}出片闸门未通过：${raw}。已自动尝试修复；若重试仍失败，请点「重试生成脚本」。`
     }
     if (/不可出片|请先完成确认闸门/.test(raw)) {
       return `${prefix}脚本状态已变化：${raw}。请刷新后重新确认。`
     }
-    return `${prefix}出片未启动：${raw}。可点「继续出片」重试。`
+    return `${prefix}出片未启动：${raw}。可点「继续出片」重试（将自动修复已知问题）。`
   }
 
   /** V4.164/F03：确认已成功但 render 失败时只重试 render，不重复确认、不重复计费。 */
@@ -1520,9 +1529,9 @@ export default function ImitateVideo() {
 
               {/* V4.164/F03：编辑面板同样保留确认后的继续出片入口 */}
               {creationTask.stage === 'creation_confirmed' && (
-                <UiPanel title="继续出片" subtitle="脚本已确认，沿用同一幂等键重试 render，不会重复计费。">
+                <UiPanel title="继续出片" subtitle="脚本已确认，自动修复已知问题后沿用同一幂等键重试，不会重复计费。">
                   <UiStack>
-                    <div className="ui-message">若此前出片未启动，可继续；若供应商已受理，将命中幂等并返回原任务。</div>
+                    <div className="ui-message">点击后将自动修复时长/数字/文字等已知问题再出片；若供应商已受理，将命中幂等返回原任务。内容类问题会自动提示重新生成脚本。</div>
                     <UiButton variant="primary" block disabled={!!confirmingId || savingCreation}
                       onClick={() => void renderOnly(creationTask)}>
                       {confirmingId ? '出片请求中…' : '继续出片'}

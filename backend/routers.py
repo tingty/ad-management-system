@@ -5163,10 +5163,38 @@ async def api_imitate_render(job_id: str, body: dict,
         raise HTTPException(422, detail={
             "message": "视频模型未就绪：请先在「系统设置 → 大模型配置」测试通过 video 用途",
             "blocked": "model_not_ready"})
+    body = body or {}
     snap = imitate_render.build_render_snapshot(db, job)
+    # V4.182：快照失败时一键自动修复——确定性修复（时长/无证据数字句/文字）写回脚本，
+    # 沿用原幂等键不重复扣费；内容类问题不自动放行，返回结构化 retry_action 指引重生成。
+    auto_repair = body.get("auto_repair", True) is not False
+    repaired = None
+    if snap.get("status") != "ok" and auto_repair:
+        try:
+            import imitate_creation_script as ics
+            repaired = ics.repair_confirmed_script(db, job)
+            if repaired.get("status") == "ok":
+                snap = imitate_render.build_render_snapshot(db, job)
+        except Exception:
+            repaired = None
     if snap.get("status") != "ok":
-        raise HTTPException(422, detail={
-            "message": snap.get("reason") or "出片快照构造失败", "blocked": "render_blocked"})
+        reason = snap.get("reason") or "出片快照构造失败"
+        retry = "regenerate"
+        # 配置类问题不归脚本重生成（模型未就绪在上方已单独 422，这里是兜底）
+        if any(k in reason for k in ("模型未就绪", "配置", "未测试")):
+            retry = "config"
+        detail = {
+            "message": reason, "blocked": "render_blocked",
+            "retry_action": retry, "auto_fixable": False,
+        }
+        if repaired and repaired.get("status") in ("needs_regenerate", "blocked"):
+            detail["reason"] = repaired.get("reason") or ""
+            detail["issues"] = repaired.get("issues") or []
+            detail["message"] = "脚本已确认，但自动修复未能解决：" + (repaired.get("reason") or reason)
+        else:
+            detail["message"] = ("脚本已确认，但出片闸门未通过：" + reason +
+                                 "。可点「一键重新生成脚本」或「继续出片」重试。")
+        raise HTTPException(422, detail=detail)
     body = body or {}
     # 幂等键：优先复用创作脚本确认时的键，避免重复确认产生第二次收费
     idem = str(snap.get("idempotency_key") or "")
