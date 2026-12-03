@@ -91,6 +91,7 @@ export interface ModelTestResult {
   hint_url_label?: string
   raw?: string
   http_status?: number               // V4.34：服务器返回的 HTTP code（网络层失败为 0）
+  vision_probe?: { ok: boolean; reply?: string; message?: string; latency_ms?: number }
 }
 
 export interface ModelHealthInfo {
@@ -1846,6 +1847,8 @@ export interface ImitateTask {
   render_status?: string
   final_video_url?: string
   final_video_spec?: Record<string, any>
+  /* V4.184：成片四维质量报告（只报告，不自动重渲染） */
+  quality_report?: Record<string, any>
   asset_ids?: string[]
   error_code?: string
   error_action?: string

@@ -147,6 +147,41 @@ def fidelity_rules(level: str) -> dict:
     return copy.deepcopy(_RULES[key])
 
 
+# V4.184：五段推广叙事角色。与 fidelity.structure_role 完全解耦，
+# 不参与档位闸门，只用于脚本可读性与出片提示词的叙事完整性。
+NARRATIVE_ROLES = ("hook", "scene", "proof", "lifestyle", "cta")
+NARRATIVE_ROLE_LABELS = {
+    "hook": "钩子", "scene": "场景建立", "proof": "卖点证明",
+    "lifestyle": "生活方式", "cta": "行动号召",
+}
+
+
+def narrative_role_for(index: int, total: int) -> str:
+    """按镜头序位给出五段角色；镜头数不足时优先保留钩子/证明/CTA。"""
+    i, n = int(index or 1), max(1, int(total or 1))
+    if n <= 1:
+        return "proof"
+    if i <= 1:
+        return "hook"
+    if i >= n:
+        return "cta"
+    mid = n - 2
+    if mid <= 1:
+        return "proof"
+    pos = i - 2
+    if pos == 0:
+        return "scene"
+    if pos == mid - 1:
+        return "lifestyle"
+    return "proof"
+
+
+def narrative_coverage(script: Optional[dict]) -> set[str]:
+    shots = [s for s in (((script or {}).get("C3") or {}).get("shots") or [])
+             if isinstance(s, dict) and s.get("keep") is not False]
+    return {str(s.get("narrative_role") or "") for s in shots} & set(NARRATIVE_ROLES)
+
+
 def shot_structure_role(level: str, *, index: int, total: int) -> str:
     rules = fidelity_rules(level)
     if rules["shot_policy"] == "all_shots":

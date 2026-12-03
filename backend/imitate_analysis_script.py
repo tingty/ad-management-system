@@ -30,10 +30,12 @@ from sqlalchemy.orm import Session
 from models import ImitateAnalysisScript
 from creative_tasks import _now, _vision_model_cfg
 
-FRAMEWORK_VERSION = "imitate-analysis/1.2"
+FRAMEWORK_VERSION = "imitate-analysis/1.3"
 A_KEYS = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10")
-# E03：抽帧预算硬上限。场景变化 / 开场 / 转场邻域加密后仍不突破，控制视觉模型成本。
-FRAME_BUDGET = 12
+# V4.184：抽帧预算从 12 提到 20。优先级重排后「均匀锚点（含首/末帧）」先占额，
+# 场景切换点次之，开场加密与邻域最后补位；旧版开场点挤掉后 56% 时长的问题不再出现。
+# 仍受硬上限约束，避免视觉模型成本无上限上涨。
+FRAME_BUDGET = 20
 SCENE_DETECT_CAP = 6
 
 
@@ -102,13 +104,15 @@ def detect_scene_times(path: str, duration: float, cap: int = SCENE_DETECT_CAP) 
 
 
 def sample_frame_times(duration: float, scene_times=None, cap: int = FRAME_BUDGET) -> list[float]:
-    """按优先级挑选抽帧时码：开场 > 真实场景切换 > 均匀锚点邻域 > 普通均匀点。
+    """V4.184：先保均匀覆盖，再补场景与开场证据。
 
-    返回严格递增的秒数列表，数量不超过 cap；预算不足时先丢普通均匀点，不丢开场证据。
+    优先级：均匀锚点（含首帧/末帧）> 真实场景切换 > 开场 0.5/1/2/3s > 邻域帧。
+    返回严格递增秒数列表，数量不超过 cap。预算紧张时先丢邻域与开场加密点，
+    绝不再出现「12 帧全挤在前 15 秒、后 56% 时长未分析」。
     """
     if duration <= 0:
         return []
-    cap = max(2, min(int(cap or FRAME_BUDGET), FRAME_BUDGET))
+    cap = max(2, min(int(cap or FRAME_BUDGET), 24))
     scenes = sorted({round(float(t), 2) for t in (scene_times or [])
                      if isinstance(t, (int, float)) and 0 < float(t) < duration})
     n = 6 if duration > 6 else max(2, int(duration))
@@ -119,21 +123,21 @@ def sample_frame_times(duration: float, scene_times=None, cap: int = FRAME_BUDGE
         t = round(max(0.0, min(float(t), duration)), 2)
         candidates[t] = min(candidates.get(t, 99), priority)
 
-    add(0.0, 0)
-    for t, p in ((0.5, 1), (1.0, 1), (2.0, 1), (3.0, 1)):
-        if t < duration:
-            add(t, p)
-    for t in scenes:
-        add(t, 2)
-        add(t - 0.2, 3)
-        add(t + 0.2, 3)
-    # 均匀锚点两侧各取一个邻域帧，对应「产品展示 / 转场前后加密」的可见窗口。
-    for t in uniform[1:-1]:
-        add(t, 4)
-        add(t - 0.3, 5)
-        add(t + 0.3, 5)
+    # 0：均匀锚点（首、中、末必须在内；时长短时仍保留首尾）
     for t in uniform:
-        add(t, 6)
+        add(t, 0)
+    # 1：真实场景切换点；2：场景邻域
+    for t in scenes:
+        add(t, 1)
+        add(t - 0.2, 2)
+        add(t + 0.2, 2)
+    # 3：开场动作加密；4：均匀锚点邻域
+    for t in (0.5, 1.0, 2.0, 3.0):
+        if t < duration:
+            add(t, 3)
+    for t in uniform[1:-1]:
+        add(t - 0.3, 4)
+        add(t + 0.3, 4)
     chosen = sorted(sorted(candidates, key=lambda t: (candidates[t], t))[:cap])
     return chosen
 
@@ -439,11 +443,11 @@ async def analyze_and_store(db: Session, job, *, model_cfg: Optional[dict] = Non
         return {"status": "unavailable", "reason": "analysis 视觉模型未配置或不可用"}
 
     duration = float(req.get("duration_sec") or 0)
-    # V4.167/E03：均匀 6 帧 → 场景变化检测 + 开场 / 转场邻域加密，仍受 FRAME_BUDGET 约束。
+    # V4.184：均匀锚点（含末帧）先占额 → 真实场景切换 → 开场加密 → 邻域补位。
     scene_times = detect_scene_times(file_path, duration)
     times = sample_frame_times(duration, scene_times)
-    sampling_note = ("开场 4 点 + 真实场景切换 %d 点（含前后邻域）+ 均匀锚点；上限 %d 帧"
-                     % (len(scene_times), FRAME_BUDGET))
+    sampling_note = ("均匀锚点（含首/末帧）%d 点 + 真实场景切换 %d 点 + 开场/邻域补位；上限 %d 帧"
+                     % (6 if duration > 6 else max(2, int(duration)), len(scene_times), FRAME_BUDGET))
     try:
         import video_vision_audit as vva
         frames, finfo = vva.extract_frames(file_path, duration,

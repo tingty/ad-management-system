@@ -386,6 +386,8 @@ def _task_view(j: GenerationJob) -> dict:
         "workflow_label": step_label,
         "render_status": res.get("render_status") or "",
         "final_video_url": final_url,
+        # V4.184：四维质量报告随任务下发，只报告、不自动重渲染。
+        "quality_report": res.get("quality_report") or {},
         "final_video_spec": {
             "duration_sec": res.get("duration_sec") or 0,
             "duration_source": res.get("duration_source") or "",

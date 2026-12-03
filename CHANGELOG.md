@@ -2,6 +2,29 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.184 模仿创作视频：出片质量第一批（抽帧覆盖 / 真实识图 / 叙事与质检）
+**发布日期**：2026-12-03 15:30
+**变更类型**：新增 / 修复 / 优化
+**涉及模块**：模仿创作视频、原片分析、识图能力预检、大模型配置、创作脚本、脚本 Doctor、出片桥接、任务视图、页面 UI、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：按《AI 模仿创作视频-全流程分析与改造方案 V2》的第一批低风险高收益项改造：修复抽帧预算被开场点挤占导致后 56% 时长未分析的问题；analysis 用途连通测试加跑真实识图探针，杜绝纯文本模型假绿；创作脚本新增与 fidelity 解耦的五段叙事角色；镜头质量规则进入 Script Doctor 只警告不阻断；新增 15/30 秒快捷预设且明确以「目标制作时长（秒）」填写值为唯一事实源；成片新增四维质量报告并降 draft，不自动重渲染；补齐同原片 34.9 秒回归口径。
+**更新要点**
+- 【修复】`imitate_analysis_script.sample_frame_times()` 改为「均匀锚点（含首/末帧）→ 真实场景切换 → 开场加密 → 邻域补位」优先级，帧预算 12→20，分析框架版本升到 `imitate-analysis/1.3` 使旧缓存失效；34.9 秒原片不再只覆盖前 15 秒。
+- 【新增】`llm_catalog.vision_probe()`：生成白底绿色圆形探针图，通过 OpenAI 兼容 / Gemini 图片输入真实调用并校验形状+颜色；`test_llm_connection()` 对声明 analysis 用途的配置在文本测试通过后再跑探针，探针失败整体判未就绪；`ModelConfig.vision_probe_ok` 自动补列，`vision_capability()` 优先采用真实探针结论。
+- 【新增】创作脚本 C3.shots 新增 `narrative_role`（hook/scene/proof/lifestyle/cta），由 `narrative_role_for()` 按镜位生成，进入 C2 摘要、创作提示词与出片提示词；与 `structure_role`/fidelity 闸门完全解耦，旧脚本缺字段按序位兜底。
+- 【新增】`imitate_script_doctor` 内容质量提示：静态长镜（>6s 无运镜/动作）、缺运镜/主体动作、用户卖点无承接镜、五段角色缺失；只写 `quality_warnings`，不阻断、不改幂等键；仅在本来就需重生成时把提示附到修正指令。
+- 【新增】`video_quality_report.quality_report()`：成片抽 3 帧做产品可见性/价值可见性/视觉冲突/文字四维真实视觉质检；结果写入 `result_json.quality_report` 与任务视图，`deliverable_grade` 在 fail/unverified/unavailable 时降 draft；**不自动重渲染、不产生二次扣费**。
+- 【优化】前端「目标制作时长（秒）」新增 15/30 秒快捷按钮，文案明确「以填写值为准」；系统默认 15 秒仅是输入框初值，生成/确认/出片仍只认建单冻结的 `target_duration_sec`，平台上限只做校验不替换用户值。
+**本次优化与更改的功能 / 模块**
+- 【修复】模仿创作视频 · 原片分析：抽帧覆盖全片并保留末帧，解决分析源头失真。
+- 【新增】模仿创作视频 · 模型预检：analysis 用途必须通过真实识图探针，消除名称判定假绿。
+- 【新增】模仿创作视频 · 推广叙事：五段叙事角色进入脚本与出片提示词，不触碰 fidelity 红线。
+- 【新增】模仿创作视频 · 质量闭环：镜头质量警告 + 成片四维报告，报告只降 draft 不自动重出片。
+- 【优化】模仿创作视频 · 时长设置：15/30 秒快捷预设，用户填写值始终是唯一事实源。
+**影响范围**
+- 后端：新增 `video_quality_report.py`；`llm_catalog.py` 新增识图探针并改连通测试；`models.py` 新增 `ModelConfig.vision_probe_ok`（`ensure_schema` 自动补列）；`schemas.py` / `routers.py` / `model_health.py` / `providers.py` / `imitate_model_readiness.py` 接线；`imitate_analysis_script.py` / `imitate_creation_script.py` / `imitate_creative_brief.py` / `imitate_script_doctor.py` / `imitate_render.py` / `creative_tasks.py` / `imitate_video.py` 改动。前端：`ImitateVideo.tsx`、`LLMSettings.tsx`、`api.ts`。分析/创作框架版本升级使旧缓存失效；已确认旧脚本不改幂等键、不受新报告影响。
+**验证**
+- 专项 `test_imitate_quality_batch_v4184` 10 项全过（34.9s 抽帧覆盖与末帧、识图探针判定与 analysis 强制探针、三态判定优先探针、五段角色序列与提示词接线、质量警告不阻断、无简报不误报卖点、30/22 秒目标值归一、质量报告降 draft 且无重渲染）；模仿创作视频全套 330 项 + 16 subtests 全过；等价更新 V4.176 note 断言 1 处、V4.167 框架版本断言 1 处。全量回归、前端 build、发版校验结果以本次提交记录为准。真实供应商收费与成片规格仍属目标机部署后的外部验收。
+
 ## V4.183 模仿创作视频：视觉模型预检不再假绿
 **发布日期**：2026-12-03 12:30
 **变更类型**：修复 / 新增

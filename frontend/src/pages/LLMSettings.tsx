@@ -606,7 +606,12 @@ export default function LLMSettings() {
             </div>
 
             {testResult?.ok && (
-              <div className="alert ok">✓ 连通成功 ｜ 延迟 {testResult.latency_ms}ms ｜ 模型回复：{testResult.reply}</div>
+              <div className="alert ok">
+                ✓ 连通成功 ｜ 延迟 {testResult.latency_ms}ms ｜ 模型回复：{testResult.reply}
+                {testResult.vision_probe && (
+                  <div>V4.184 识图探针：{testResult.vision_probe.ok ? '通过（已真实识别绿色圆形）' : `未通过（${testResult.vision_probe.message || '无法读图'}）`}</div>
+                )}
+              </div>
             )}
             {testResult && !testResult.ok && (
               <div className="alert err">

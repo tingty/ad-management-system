@@ -29,7 +29,10 @@ from prompt_contract import build_prompt_contract, render_video_contract_block
 from media_spec_library import video_target as spec_video_target
 
 import imitate_creation_script as ics
-from imitate_creative_brief import validate_migration, normalize_timeline_to_target
+from imitate_creative_brief import (
+    validate_migration, normalize_timeline_to_target, narrative_role_for,
+    NARRATIVE_ROLE_LABELS,
+)
 
 # 桥接前的合规闸门：创作脚本 C7 的 blocking_issues 必须为空（确认时已校验，这里二次确认）
 BRIDGE_VERSION = "imitate-render/1.2"
@@ -200,6 +203,9 @@ def build_render_snapshot(db: Session, job) -> dict:
             "visual": str(s.get("visual_prompt") or ""),
             "camera": str(s.get("camera") or s.get("movement_path") or ""),
             "motion": str(s.get("transition") or ""),
+            # V4.184：五段叙事角色进入出片提示词；旧脚本缺字段时按序位兜底。
+            "narrative_role": str(s.get("narrative_role") or
+                                  narrative_role_for(i, len(shots) or 1)),
             # V4.88 无字策略：不把字幕/口播送进画面（品牌字由播放层叠加）
             "vo": "",
         })
@@ -289,7 +295,11 @@ def build_render_snapshot(db: Session, job) -> dict:
         parts.append("用户创作要求：" + direction[:600])
     seg = []
     for s in plan["shots"]:
-        line = "[%s] %s" % (s.get("t") or "", s.get("visual") or "")
+        role = str(s.get("narrative_role") or "")
+        role_label = NARRATIVE_ROLE_LABELS.get(role, "")
+        line = "[%s]%s %s" % (
+            s.get("t") or "", ("（叙事角色：%s）" % role_label if role_label else ""),
+            s.get("visual") or "")
         if s.get("camera"):
             line += "（运镜：%s）" % s["camera"]
         if s.get("motion"):

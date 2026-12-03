@@ -49,6 +49,8 @@ def model_readiness(db) -> Dict[str, Any]:
         item = cw_workshop._cfg_view(cfg, usage, reason)
         item.update({
             "last_test_ok": (bool(cfg.last_test_ok) if cfg else None),
+            # V4.184：真实识图探针结论随预检下发，前端可区分「只测了文本」与「真能读图」。
+            "vision_probe_ok": (getattr(cfg, "vision_probe_ok", None) if cfg else None),
             "required": required,
             "blocks": blocks,
             "note": note,
@@ -67,7 +69,8 @@ def model_readiness(db) -> Dict[str, Any]:
     # 纯文本/无法确认视觉能力时 ready=false 并给精确原因，杜绝「预检全绿却真失败」。
     vision_reason = analysis_reason
     vision_note = ("与「文本分析」共用同一条 analysis 配置；原片分析要求该配置已通过连通测试，"
-                   "且具备图片输入能力")
+                   "且具备图片输入能力；V4.184 起 analysis 用途的测试会加跑真实识图探针"
+                   "（绿色圆形识别），探针未通过不算视觉就绪")
     if not vision_reason and analysis_cfg is not None:
         v_state, v_detail = vision_capability(analysis_cfg)
         if v_state == "no":

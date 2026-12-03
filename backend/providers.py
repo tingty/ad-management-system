@@ -1752,6 +1752,13 @@ def vision_capability(cfg) -> tuple[str, str]:
     model = str(getattr(cfg, "model", "") or "").strip()
     prov = str(getattr(cfg, "provider", "") or "").strip()
     label = f"{prov}/{model}".strip("/")
+    # V4.184：真实识图探针结论优先于模型名猜测。探针失败说明该配置确实读不了图，
+    # 即使名称含 vl/plus 也不能算视觉就绪。
+    probe = getattr(cfg, "vision_probe_ok", None)
+    if probe is True:
+        return ("yes", "")
+    if probe is False:
+        return ("no", f"{label} 的真实识图探针未通过，无法读取抽帧图片")
     if _TEXT_ONLY_MODEL_HINT.search(model) or _TEXT_ONLY_MODEL_HINT.search(prov):
         return ("no", f"{label} 属于已知纯文本模型，无法读取抽帧图片")
     if _VISION_MODEL_HINT.search(model) or _VISION_MODEL_HINT.search(prov):

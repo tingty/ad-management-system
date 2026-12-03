@@ -2802,6 +2802,8 @@ async def test_model(req: ModelTestIn):
         "protocol": req.protocol,
         "endpoint": req.endpoint,
         "params": req.params,
+        # V4.184：analysis 用途必须加跑真实识图探针，避免纯文本模型假绿。
+        "usage": req.usage,
     })
     return result
 

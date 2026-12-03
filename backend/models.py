@@ -26,6 +26,8 @@ class ModelConfig(Base):
     last_test_http_code = Column(Integer, nullable=True)   # 服务器返回的 HTTP code；网络层失败为 0/NULL
     last_test_error = Column(Text, nullable=True)          # 失败 log：HTTP code + 服务器返回错误 + 诊断
     last_test_latency_ms = Column(Integer, nullable=True) # 成功时记录延迟
+    # V4.184：analysis 用途配置的真实识图探针结果（NULL=未测/不适用，True/False=已实测）。
+    vision_probe_ok = Column(Boolean, nullable=True)
 
 class SystemState(Base):
     """轻量 KV：记录全局运行戳（如每日连通测试的最后执行日期），跨进程/多 worker 去重。"""

@@ -834,15 +834,19 @@ async def _drive(db: Session, job: GenerationJob) -> None:
         # 视觉工具不可用只标 unavailable，不冒充"已复核通过"，也不误伤成片。
         vision = await _vision_audit_of(db, snap, saved)
         vision_fail = vision.get("status") == "violation"
+        # V4.184：成片四维质量报告（只报告，不自动重渲染、不二次扣费）。
+        quality = await _quality_report_of(db, snap, saved)
         # V4.175/R19：证据不足/复核不可用不再被当成「已检查通过」。
         # 技术生成成功可以保留成片，但交付等级降为 draft，不计入可投放成品。
         _snap_meta = snap.get("meta") or {}
         evidence_status = (str(_snap_meta.get("evidence_gate") or "")
                            if str(job.kind or "") == "imitate_video" else "")
         grade = deliverable_grade(verdict, spec_check, vision,
-                                  evidence_status=evidence_status)
+                                  evidence_status=evidence_status,
+                                  quality_status=str(quality.get("status") or ""))
         archive_verdict = {**verdict, "vision_fail": vision_fail, "spec_check": spec_check,
-                           "vision": vision, "evidence_status": evidence_status,
+                           "vision": vision, "quality_report": quality,
+                           "evidence_status": evidence_status,
                            "deliverable_grade": grade}
         asset = _archive(db, job, saved, snap, archive_verdict)
         job.asset_ids = [asset.asset_id]
@@ -900,13 +904,31 @@ async def _drive(db: Session, job: GenerationJob) -> None:
             "text_overlay": (snap.get("meta") or {}).get("text_overlay") or {},
             # V4.94 阶段三：视觉复核结论随成片落库；unavailable 如实标注未复核。
             "vision_audit": vision,
+            # V4.184：四维质量报告随成片归档，只报告不自动重渲染。
+            "quality_report": quality,
             "note": (verdict["note"] + (" " + spec_check["note"] if spec_check.get("note") else "")
-                     + (" " + (vision.get("note") or "") if vision.get("note") else "")).strip(),
+                     + (" " + (vision.get("note") or "") if vision.get("note") else "")
+                     + (" " + (quality.get("note") or "") if quality.get("note") else "")).strip(),
         }
         job.evidence_json = saved.get("evidence") or evidence
         job.updated_at = _now()
         _recount(db, _batch_of(db, job), commit=True)
         return
+
+
+async def _quality_report_of(db: Session, snap: dict, saved: dict) -> dict:
+    """V4.184：成片质量报告；只读抽帧质检，失败/不可用如实返回，不抛异常阻断交付。"""
+    try:
+        import video_quality_report as vqr
+        return await vqr.quality_report(
+            str(saved.get("file_path") or ""),
+            float(saved.get("duration_sec") or 0),
+            _vision_model_cfg(db),
+            count=3,
+        )
+    except Exception as e:
+        return {"status": "unavailable", "version": "video-quality-report/1.0",
+                "reason": f"质量报告异常：{type(e).__name__}", "checks": {}}
 
 
 def _vision_model_cfg(db: Session) -> Optional[dict]:
@@ -974,7 +996,8 @@ def _duration_verdict(snap: dict, saved: dict) -> dict:
 
 
 def deliverable_grade(verdict: Optional[dict], spec_check: Optional[dict] = None,
-                      vision: Optional[dict] = None, *, evidence_status: str = "") -> str:
+                      vision: Optional[dict] = None, *, evidence_status: str = "",
+                      quality_status: str = "") -> str:
     """V4.175/R19：把时长、媒体规则、内容复核与证据状态汇总成单一交付等级。
 
     - ok            ：硬规则与复核均通过，可作为可投放成品；
@@ -987,6 +1010,10 @@ def deliverable_grade(verdict: Optional[dict], spec_check: Optional[dict] = None
     if (not v.get("ok", True) or sc.get("status") == "hard_fail"
             or vi.get("status") == "violation"):
         return "noncompliant"
+    # V4.184：质量报告 fail/unverified/unavailable 只降 draft，绝不判 noncompliant
+    # 或自动重渲染（避免二次扣费）；原片保留供人工核对。
+    if str(quality_status or "") in ("fail", "unverified", "unavailable"):
+        return "draft"
     if vi.get("status") == "unavailable" or str(evidence_status or "") in (
             "needs_input", "unavailable", "unverified", "needs_review"):
         return "draft"

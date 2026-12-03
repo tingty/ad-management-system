@@ -26,7 +26,7 @@ def _read(rel):
 class TestN01ProductObservations(unittest.TestCase):
     def test_framework_version_bumped(self):
         import imitate_analysis_script as ias
-        self.assertEqual(ias.FRAMEWORK_VERSION, "imitate-analysis/1.2")
+        self.assertEqual(ias.FRAMEWORK_VERSION, "imitate-analysis/1.3")
         self.assertIn("product_observations", ias._ANALYSIS_SYSTEM)
 
     def test_observations_visible_inferred_split(self):

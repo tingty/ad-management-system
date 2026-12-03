@@ -24,6 +24,8 @@ class ModelTestIn(BaseModel):
     # 此前缺少该字段，routers.test_model 读取 req.params 会抛 AttributeError → 接口 500，
     # 前端「保存并测试」必然失败。
     params: Optional[dict] = None
+    # V4.184：未保存配置的连通测试也要按用途决定是否跑识图探针。
+    usage: Optional[Any] = None
 
 class ModelConfigOut(BaseModel):
     id: int
@@ -42,6 +44,8 @@ class ModelConfigOut(BaseModel):
     last_test_http_code: Optional[int] = None
     last_test_error: Optional[str] = None
     last_test_latency_ms: Optional[int] = None
+    # V4.184：analysis 用途配置的真实识图探针结果（None=未测/不适用）。
+    vision_probe_ok: Optional[bool] = None
     in_use: bool = False                          # 是否为该用途当前实际生效（被系统功能采用）的配置
     class Config:
         from_attributes = True

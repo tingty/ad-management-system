@@ -1097,10 +1097,14 @@ export default function ImitateVideo() {
                     </UiSelect>
                   </UiFormRow>
                   <UiFormRow label="目标制作时长（秒）" htmlFor="iv-duration"
-                    hint="默认 15 秒，须落在所选规格的时长区间内；这是新片目标，不取原片时长或平台上限。">
-                    <UiInput id="iv-duration" type="number" min={1} max={300}
-                      value={targetDurationSec}
-                      onChange={e => setTargetDurationSec(Math.max(1, Math.min(300, parseInt(e.target.value, 10) || 15)))} />
+                    hint="以这里填写的数值为准：15/30 只是快捷预设，系统不会自动改成默认值或平台上限；须落在所选规格的时长区间内。">
+                    <UiActionRow inline>
+                      <UiButton active={targetDurationSec === 15} onClick={() => setTargetDurationSec(15)}>15 秒</UiButton>
+                      <UiButton active={targetDurationSec === 30} onClick={() => setTargetDurationSec(30)}>30 秒</UiButton>
+                      <UiInput id="iv-duration" type="number" min={1} max={300}
+                        value={targetDurationSec}
+                        onChange={e => setTargetDurationSec(Math.max(1, Math.min(300, parseInt(e.target.value, 10) || 15)))} />
+                    </UiActionRow>
                   </UiFormRow>
                 </div>
               </div>
@@ -1342,6 +1346,20 @@ export default function ImitateVideo() {
                             <MetaRow label="渲染等待" value={t.render_wait_sec != null ? `${t.render_wait_sec} 秒` : '历史任务无受理时刻'} />
                             <MetaRow label="总耗时" value={t.total_elapsed_sec != null ? `${t.total_elapsed_sec} 秒` : '—'} />
                           </div>
+                          {Object.keys(t.quality_report || {}).length > 0 && (
+                            <UiPanel title="成片质量报告" subtitle="V4.184 · 四维质检只报告，不自动重渲染（避免二次扣费）">
+                              <div className="ui-kv">
+                                <MetaRow label="报告状态" value={String((t.quality_report as any)?.status || '—')} />
+                                <MetaRow label="抽帧数" value={String((t.quality_report as any)?.frames_checked || '—')} />
+                                {Object.entries((t.quality_report as any)?.checks || {}).map(([dim, v]: [string, any]) => (
+                                  <MetaRow key={dim} label={dim} value={String(v?.status || '—')} />
+                                ))}
+                              </div>
+                              {(t.quality_report as any)?.note && (
+                                <div className="ui-field-hint">{String((t.quality_report as any).note)}</div>
+                              )}
+                            </UiPanel>
+                          )}
                         </UiStack>
                       ) : (
                         <div className="ui-empty">成片尚未生成</div>
@@ -1479,6 +1497,7 @@ export default function ImitateVideo() {
                           <span className="ui-badge on">#{s.index || i + 1}</span>
                           <span className="ui-badge">{[s.tc_start, s.tc_end].filter(Boolean).join('→') || '时码未定'}</span>
                           <span className="ui-badge">时长 {s.duration || '—'}</span>
+                          {s.narrative_role && <span className="ui-badge">{({ hook: '钩子', scene: '场景', proof: '证明', lifestyle: '生活', cta: 'CTA' } as Record<string, string>)[s.narrative_role] || s.narrative_role}</span>}
                         </div>
                         <div className="ui-shot-line"><span>画面指令：</span>{s.visual_prompt || '—'}</div>
                         <div className="ui-shot-line"><span>运镜：</span>{s.camera || s.movement_path || '—'}</div>

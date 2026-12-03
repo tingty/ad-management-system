@@ -16,6 +16,10 @@
 - gemini     ：Google Gemini /v1beta/models/{model}:generateContent?key=
 """
 from typing import Optional
+import base64
+import io
+import json
+import re
 import time
 import httpx
 
@@ -1185,6 +1189,92 @@ _TESTERS = {"openai": _test_openai, "anthropic": _test_anthropic, "gemini": _tes
             "generic-video": _test_generic_video, "aliyun-maas-video": _test_generic_video}
 
 
+def _vision_probe_image() -> bytes:
+    """生成 96×96 白底绿色圆形探针图；不落盘、不依赖网络素材。"""
+    from PIL import Image, ImageDraw
+    im = Image.new("RGB", (96, 96), "white")
+    ImageDraw.Draw(im).ellipse((12, 12, 84, 84), fill="green")
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_VISION_PROBE_Q = (
+    "图片中是一个什么形状、什么颜色？只输出严格 JSON："
+    '{"shape":"circle|square","color":"green|red|blue"}，不要解释。'
+)
+
+
+def _vision_probe_ok(raw: str) -> bool:
+    text = str(raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    shape_ok = bool(re.search(r"circle|圆形", text, re.I))
+    color_ok = bool(re.search(r"green|绿色", text, re.I))
+    if shape_ok and color_ok:
+        return True
+    try:
+        obj = json.loads(text)
+        return (str(obj.get("shape") or "").lower() in ("circle", "圆形")
+                and str(obj.get("color") or "").lower() in ("green", "绿色"))
+    except Exception:
+        return False
+
+
+async def vision_probe(req: dict, preset: Optional[dict] = None) -> dict:
+    """V4.184：真实图片输入探针。只支持 openai / gemini 文本多模态协议。
+
+    返回 {"ok": bool, "reply": str, "latency_ms": int, "error_type": str, "message": str}。
+    纯文本模型会返回 ok=False（error_type=vision_unsupported 或 vision_mismatch），
+    不再因为「文本连通测试通过」被误判为视觉就绪。
+    """
+    provider = req.get("provider") or "custom"
+    protocol = req.get("protocol") or _resolve_protocol(provider)
+    api_key, base_url, model = req.get("api_key"), (req.get("base_url") or "").strip(), req.get("model")
+    if not (api_key and base_url and model):
+        return {"ok": False, "error_type": "bad_request", "message": "缺少 api_key / base_url / model"}
+    if protocol not in ("openai", "gemini"):
+        return {"ok": False, "error_type": "vision_unsupported",
+                "message": f"协议 {protocol} 未提供图片输入探针，无法确认视觉能力"}
+    image = _vision_probe_image()
+    b64 = base64.b64encode(image).decode("ascii")
+    t0 = time.time()
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            if protocol == "openai":
+                r = await c.post(
+                    base_url.rstrip("/") + "/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={"model": model, "temperature": 0, "max_tokens": 64,
+                          "messages": [{"role": "user", "content": [
+                              {"type": "text", "text": _VISION_PROBE_Q},
+                              {"type": "image_url", "image_url": {
+                                  "url": "data:image/png;base64," + b64}},
+                          ]}]},
+                )
+                r.raise_for_status()
+                raw = r.json()["choices"][0]["message"]["content"]
+            else:
+                r = await c.post(
+                    base_url.rstrip("/") + f"/v1beta/models/{model}:generateContent?key={api_key}",
+                    headers={"Content-Type": "application/json"},
+                    json={"contents": [{"role": "user", "parts": [
+                        {"text": _VISION_PROBE_Q},
+                        {"inline_data": {"mime_type": "image/png", "data": b64}},
+                    ]}], "generationConfig": {"maxOutputTokens": 64}},
+                )
+                r.raise_for_status()
+                raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    except Exception as e:
+        return {"ok": False, "error_type": "vision_probe_failed",
+                "message": "识图探针调用失败：" + type(e).__name__ + ": " + str(e)[:120]}
+    ok = _vision_probe_ok(raw)
+    return {"ok": ok, "reply": str(raw)[:120], "latency_ms": int((time.time() - t0) * 1000),
+            "error_type": "" if ok else "vision_mismatch",
+            "message": "" if ok else "模型未正确识别探针图的形状或颜色，不视为具备视觉分析能力"}
+
+
 async def test_llm_connection(req: dict) -> dict:
     """统一入口：按 provider 查目录决定协议，发起真实最小调用并返回结构化结果。
 
@@ -1197,6 +1287,18 @@ async def test_llm_connection(req: dict) -> dict:
     protocol = req.get("protocol") or _resolve_protocol(provider)
     tester = _TESTERS.get(protocol, _test_openai)
     res = await tester(req, preset)
+    # V4.184：声明了 analysis 用途的配置，文本连通通过还不够——必须真实读图通过。
+    # 只补一次最小图片调用；纯文本模型在这里被如实判失败，杜绝「预检假绿」。
+    raw_usage = req.get("usage") or req.get("usages") or []
+    usages = [str(x) for x in raw_usage] if isinstance(raw_usage, (list, tuple)) else [str(raw_usage)]
+    if "analysis" in usages and res.get("ok") and protocol in ("openai", "gemini"):
+        probe = await vision_probe(req, preset)
+        res["vision_probe"] = probe
+        if not probe.get("ok"):
+            res["ok"] = False
+            res["error_type"] = probe.get("error_type") or "vision_mismatch"
+            res["message"] = (str(res.get("message") or "").strip() + " " +
+                              str(probe.get("message") or "识图探针未通过")).strip()
     # V4.34：统一补齐 http_status，供每日自动测试落库。
     # - 失败分支（_classify_error）已带真实 HTTP code；网络层异常为 0
     # - 成功分支 / 缺参提前返回未带，这里补 200 / 0

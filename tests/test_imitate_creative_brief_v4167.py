@@ -129,8 +129,14 @@ class TestBriefAndRules(unittest.TestCase):
         self.assertIn(7.5, times)
         self.assertIn(15.0, times)
         self.assertTrue(any(0 < t < 0.6 for t in times))
+        # V4.184：均匀锚点先占额，末帧必须在采样内；34.9s 不再只盖前 43%。
+        self.assertEqual(times[-1], 30.0)
+        full = ias.sample_frame_times(34.9, [8.0, 17.0, 26.0], cap=ias.FRAME_BUDGET)
+        self.assertEqual(full[-1], 34.9)
+        self.assertGreater(full[-2], 20.0)
         plain = ias.sample_frame_times(18.0, None, cap=6)
         self.assertLessEqual(len(plain), 6)
+        self.assertEqual(plain[-1], 18.0)
 
 
 class TestTaskAndScriptContract(unittest.TestCase):

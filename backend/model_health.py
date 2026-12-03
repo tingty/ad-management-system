@@ -58,6 +58,8 @@ def _cfg_request(cfg: ModelConfig) -> dict:
         "model": cfg.model,
         "endpoint": params.get("endpoint"),
         "params": params,
+        # V4.184：已保存配置按落库用途决定是否加跑识图探针。
+        "usage": cfg.usages if isinstance(cfg.usages, list) else (cfg.usage or ""),
     }
 
 
@@ -89,6 +91,10 @@ async def test_one(db, cfg: ModelConfig) -> dict:
     cfg.last_test_http_code = int(res.get("http_status") or 0)
     cfg.last_test_latency_ms = res.get("latency_ms")
     cfg.last_test_error = None if cfg.last_test_ok else _build_error_log(res)
+    # V4.184：识图探针结论独立留痕，供模型预检与 vision_capability 判定使用。
+    probe = res.get("vision_probe")
+    if isinstance(probe, dict):
+        cfg.vision_probe_ok = bool(probe.get("ok"))
     return res
 
 

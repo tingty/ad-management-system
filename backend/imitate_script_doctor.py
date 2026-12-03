@@ -29,6 +29,7 @@ build_render_snapshot 里临时生效，脚本生成阶段从未跑过。
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any, Optional
 
 DOCTOR_VERSION = "imitate-doctor/1.0"
@@ -99,6 +100,60 @@ def _evidence_analysis(script: dict, analysis: dict, req: dict, meta: Optional[d
     return creation_evidence_adapter(ctx)
 
 
+def _user_selling_points(req: Optional[dict], meta: Optional[dict]) -> list[str]:
+    """只取用户主动提供的卖点，不含原片观察/推断，避免无简报任务被误判。"""
+    ctx = meta.get("creation_context") if isinstance(meta, dict) else None
+    facts = ctx.get("user_facts") if isinstance(ctx, dict) else None
+    points: list[str] = []
+    for f in facts if isinstance(facts, list) else []:
+        if isinstance(f, dict) and str(f.get("kind") or "") == "selling_point" and f.get("value"):
+            points.append(str(f["value"])[:160])
+    if not points:
+        brief = (req or {}).get("product_brief") or {}
+        if isinstance(brief, dict):
+            points = [str(x) for x in (brief.get("selling_points") or []) if str(x).strip()]
+    return points
+
+
+def _quality_warnings(script: dict, req: Optional[dict], meta: Optional[dict]) -> list[dict]:
+    """V4.184：内容质量提示（不阻断、不自动放行；仅随 Doctor 快照留痕）。"""
+    from imitate_creative_brief import parse_timecode, narrative_coverage, NARRATIVE_ROLES
+    warnings: list[dict] = []
+    shots = [s for s in ((script.get("C3") or {}).get("shots") or [])
+             if isinstance(s, dict) and s.get("keep") is not False]
+    for s in shots:
+        idx = int(s.get("index") or 0) or shots.index(s) + 1
+        try:
+            dur = float(parse_timecode(s.get("duration") or 0))
+        except (TypeError, ValueError):
+            dur = 0.0
+        has_motion = any(str(s.get(k) or "").strip() for k in
+                         ("camera", "movement_path", "transition"))
+        if not has_motion and dur > 6:
+            warnings.append({"code": "STATIC_SHOT_TOO_LONG", "shot": idx,
+                             "detail": f"第 {idx} 镜 {dur:g}s 无运镜/主体动作，超过 6 秒静态镜上限"})
+        elif not has_motion:
+            warnings.append({"code": "MISSING_SHOT_MOTION", "shot": idx,
+                             "detail": f"第 {idx} 镜未标注运镜或主体动作"})
+    points = _user_selling_points(req, meta)
+    if points:
+        visuals = " ".join(str(s.get("visual_prompt") or "") for s in shots)
+        covered = False
+        for p in points:
+            tokens = [t for t in re.split(r"[\s,，、；;。·（）()]+", p) if len(t) >= 2]
+            if any(str(t) in visuals for t in tokens[:5]):
+                covered = True
+                break
+        if not covered:
+            warnings.append({"code": "SELLING_POINT_NOT_COVERED", "shot": 0,
+                             "detail": "用户提供的主推卖点没有专属镜头承接"})
+    missing = [r for r in NARRATIVE_ROLES if r not in narrative_coverage(script)]
+    if missing and shots:
+        warnings.append({"code": "NARRATIVE_ROLES_INCOMPLETE", "shot": 0,
+                         "detail": "五段叙事角色缺失：" + "、".join(missing)})
+    return warnings
+
+
 def preflight_script(script: Optional[dict], *, analysis: Optional[dict] = None,
                      req: Optional[dict] = None, meta: Optional[dict] = None,
                      target_duration_sec: int = 0,
@@ -123,7 +178,7 @@ def preflight_script(script: Optional[dict], *, analysis: Optional[dict] = None,
                 "issues": [{"code": "SCRIPT_NOT_OBJECT", "action": ACTION_BLOCK,
                             "reason": "脚本不是合法对象"}],
                 "regen_hints": [], "regen_attempts": regen_attempts,
-                "doctor_version": DOCTOR_VERSION}
+                "quality_warnings": [], "doctor_version": DOCTOR_VERSION}
 
     out = copy.deepcopy(script)
     fixed: list[dict] = []
@@ -225,7 +280,10 @@ def preflight_script(script: Optional[dict], *, analysis: Optional[dict] = None,
     except Exception:
         pass
 
-    # ---- 阶段 6：去重 + 生成重生成修正指令 ----
+    # ---- 阶段 6：内容质量提示（V4.184，不阻断、不自动放行）----
+    quality_warnings = _quality_warnings(out, req, meta)
+
+    # ---- 阶段 7：去重 + 生成重生成修正指令 ----
     seen: set[str] = set()
     uniq: list[dict] = []
     for it in issues:
@@ -246,6 +304,10 @@ def preflight_script(script: Optional[dict], *, analysis: Optional[dict] = None,
 
     has_block = any(i["action"] == ACTION_BLOCK for i in issues)
     has_regen = any(i["action"] == ACTION_REGENERATE for i in issues)
+    # 只有本来就需要重生成时才把质量提示塞进修正指令，避免无简报任务被迫重生成。
+    if has_regen and quality_warnings:
+        regen_hints.append("- 同时修正内容质量提示：" +
+                           "；".join(str(w["code"]) for w in quality_warnings[:4]))
     if has_block:
         status = "blocked"
     elif has_regen:
@@ -258,6 +320,7 @@ def preflight_script(script: Optional[dict], *, analysis: Optional[dict] = None,
     return {
         "script": out, "status": status, "fixed": fixed, "issues": issues,
         "regen_hints": regen_hints, "regen_attempts": regen_attempts,
+        "quality_warnings": quality_warnings,
         "doctor_version": DOCTOR_VERSION,
     }
 
@@ -286,4 +349,8 @@ def doctor_summary(result: dict) -> dict:
                     "reason": str(x.get("reason") or "")[:120]}
                    for x in (result.get("issues") or [])],
         "regen_attempts": int(result.get("regen_attempts") or 0),
+        "quality_warnings": [{"code": str(w.get("code") or ""),
+                              "shot": int(w.get("shot") or 0),
+                              "detail": str(w.get("detail") or "")[:160]}
+                             for w in (result.get("quality_warnings") or [])],
     }

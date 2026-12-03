@@ -29,9 +29,10 @@ from providers import get_llm_with_info, finalize_invocation
 from imitate_creative_brief import (
     fidelity_rules, migration_plan, normalize_product_brief, product_claim_issues,
     shot_structure_role, validate_migration, normalize_timeline_to_target,
+    narrative_role_for, NARRATIVE_ROLES,
 )
 
-FRAMEWORK_VERSION = "imitate-creation/1.2"
+FRAMEWORK_VERSION = "imitate-creation/1.3"
 C_KEYS = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8")
 
 # V4.168/P0-B：按真实失败原因给出可执行的唯一动作，不再把所有失败都指向「测试模型」。
@@ -319,6 +320,8 @@ def _base_shots(analysis: dict, fidelity: str) -> list[dict]:
             "keep": True,
             # V4.167/E02：档位不是标签，逐镜结构角色由同一套规则生成，供确认闸门复核。
             "structure_role": shot_structure_role(fidelity, index=i, total=len(src) or 1),
+            # V4.184：五段叙事角色与 fidelity 解耦，只服务于推广叙事完整性。
+            "narrative_role": narrative_role_for(i, len(src) or 1),
         })
     return out
 
@@ -423,10 +426,13 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
                 "shot_size": "", "camera": "", "movement_path": "", "transition": "",
                 "first_frame_ref": "", "keep": True,
                 "structure_role": shot_structure_role(fidelity, index=i, total=len(shots)),
+                "narrative_role": narrative_role_for(i, len(shots)),
             }, s))
         norm = [s for s in norm if s.get("keep", True)]
         for i, s in enumerate(norm, start=1):
             s["index"] = i
+            role = str(s.get("narrative_role") or "")
+            s["narrative_role"] = role if role in NARRATIVE_ROLES else narrative_role_for(i, len(norm))
         shots = norm
     a6 = analysis.get("A6") or {}
     toggles_in = c5in.get("toggles") or req.get("commercial_options") or {}
@@ -451,7 +457,8 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
             "migration_plan": plan,
             "hook": "", "cta": "", "retention_note": "",
             "shots": [{"index": s.get("index"), "duration": s.get("duration"),
-                       "structure_role": s.get("structure_role")} for s in shots],
+                       "structure_role": s.get("structure_role"),
+                       "narrative_role": s.get("narrative_role")} for s in shots],
         }, c2in),
         "C3": {"shots": shots},
         "C4": _merge_dict({
@@ -548,13 +555,13 @@ V4.168 输出硬约束：只输出一个以 { 开头、以 } 结尾的 JSON 对�
 顶层键必须完整包含 C1..C8：
 C1 {spec_id,platform,ad_product,target_aspect,target_size,duration_min,duration_max,verification}
 C2 {fidelity,fidelity_rules,migration_plan:{keep,change,prove,action,verify},hook,cta,retention_note,shots:[{index,duration,structure_role}]}
-C3 {shots:[{index,tc_start,tc_end,duration,visual_prompt,negative_prompt,shot_size,camera,movement_path,transition,first_frame_ref,keep}]}
+C3 {shots:[{index,tc_start,tc_end,duration,visual_prompt,negative_prompt,shot_size,camera,movement_path,transition,first_frame_ref,keep,narrative_role}]}
 C4 {primary,secondary,accent,tone,light_type,brand_color_correction,style_note}
 C5 {toggles:{brand,copy,sales,promotion},items:[{type,original,rewritten,retain,reason}],not_verbatim_statement}
 C6 {subtitles:[{text,duration_sec,style}],voiceover_text,voiceover_note,subtitle_style}
 C7 {removed_claims,absolute_terms,evidence_refs,promise_number_action}
 C8 {estimated_cost,model_usage,shot_count,spec_id}
-硬要求：1) C1/C8 的规格与成本字段由系统代码冻结，模型只需回显；2) C3 逐镜必须具体可执行，visual_prompt 不写任何文字/logo/水印/价格；3) C5 保留项必须改写，不得与 original 相同，不新增未核实事实；4) A9 标记的承诺数字、绝对化用语、未核实声明一律不写进 C5/C6；5) C2.fidelity 必须等于用户选项；6) C6 口播只给改写文案，不做 TTS；7) 删镜用 keep=false，排序用 index；8) 原片只提供创作机制，产品功能/外观/价格/承诺只取自目标产品简报，原片品牌促销与效果承诺不得迁移；9) C2.migration_plan 必须写清保留、改变、如何证明目标产品价值、期待什么行动；10) A10 的「为什么有效」是创意假设，不是转化结论。"""
+硬要求：1) C1/C8 的规格与成本字段由系统代码冻结，模型只需回显；2) C3 逐镜必须具体可执行，visual_prompt 不写任何文字/logo/水印/价格；3) C5 保留项必须改写，不得与 original 相同，不新增未核实事实；4) A9 标记的承诺数字、绝对化用语、未核实声明一律不写进 C5/C6；5) C2.fidelity 必须等于用户选项；6) C6 口播只给改写文案，不做 TTS；7) 删镜用 keep=false，排序用 index；8) 原片只提供创作机制，产品功能/外观/价格/承诺只取自目标产品简报，原片品牌促销与效果承诺不得迁移；9) C2.migration_plan 必须写清保留、改变、如何证明目标产品价值、期待什么行动；10) A10 的「为什么有效」是创意假设，不是转化结论；11) V4.184 每镜必须标注 narrative_role（hook/scene/proof/lifestyle/cta），镜头数不足时至少覆盖 hook 与 cta，且不得改写 structure_role。"""
 
 _CREATION_USER_TMPL = """请基于以下证据生成完整创作脚本 C1–C8 的 JSON。
 
