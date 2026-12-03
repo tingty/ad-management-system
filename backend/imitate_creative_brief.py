@@ -352,9 +352,13 @@ def resolve_creation_context(user_brief: Optional[dict] = None,
 # V4.172 / R06：确认与出片共用的硬门（同一脚本 / 上下文给出一致结论）
 # ---------------------------------------------------------------------------
 def parse_timecode(value) -> float:
-    """V4.173/R05：统一时码解析——数值秒 / MM:SS.mmm / HH:MM:SS.mmm → 有限非负秒。
+    """V4.177/R01：统一时码解析——数值秒 / MM:SS.mmm / HH:MM:SS.mmm /
+    HH:MM:SS:FF（或 HH:MM:SS:CC，末段为百分秒）→ 有限非负秒。
 
-    拒绝 NaN / Infinity / 负号 / 非法分段；无法解析抛 ValueError，由调用方给出可读原因。
+    V4.173 仅支持最多 3 段，但分析脚本 A4 / 创作脚本 C3 由视觉/文案模型稳定输出
+    4 段 SMPTE 形态时码（实测 `00:00:02:29`，逐镜 duration 完全吻合「末段=百分秒」），
+    导致确认闸门 TIMELINE_UNPARSABLE 全量误拦。本版兼容 4 段：末段按百分秒 /100
+    归一（0≤末段<100），保持与上游脚本同一口径；仍拒绝 NaN/Infinity/负数/非法分段。
     """
     if isinstance(value, bool):
         raise ValueError("invalid_timecode_bool")
@@ -373,6 +377,13 @@ def parse_timecode(value) -> float:
         sec = int(parts[0]) * 60 + float(parts[1])
     elif len(parts) == 3:
         sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    elif len(parts) == 4:
+        # 4 段 SMPTE/百分秒：HH:MM:SS:FF(CC)，末段归一为百分秒。
+        hundredths = float(parts[3])
+        if not math.isfinite(hundredths) or hundredths < 0 or hundredths >= 100:
+            raise ValueError("invalid_timecode_fraction")
+        sec = (int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+               + hundredths / 100.0)
     else:
         raise ValueError("invalid_timecode_parts")
     if not math.isfinite(sec) or sec < 0:
