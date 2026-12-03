@@ -28,6 +28,10 @@ from claims import (EvidenceSnapshot, audit_copy_fields, check_claim_qualifiers,
 _TIME_RE = re.compile(r"\[?\d+(?:\.\d+)?\s*[-–—~至到]\s*\d+(?:\.\d+)?\s*s(?:ec(?:onds)?)?\]?", re.I)
 _DUR_RE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?\s*(?:s|sec|seconds?|秒)\b", re.I)
 _DIM_RE = re.compile(r"(?<!\d)\d{3,4}\s*[x×]\s*\d{3,4}(?!\d)", re.I)
+# V4.179：镜头旋转角度是运镜几何参数，不是价格/效果/评分承诺。线上真实脚本的
+# visual_prompt 含「slight clockwise rotation (~5°)」被 A06/N01 当成无证据数字拦下，
+# 导致已确认脚本无法出片。只剔除带角度单位的数字；5%、5 倍、5 元等商业量化仍照常拦截。
+_ANGLE_RE = re.compile(r"(?<![\d.])\d+(?:[.,]\d+)?\s*(?:°|度)", re.I)
 
 _FALLBACK = {
     "hook": "看看它能解决什么",
@@ -47,7 +51,7 @@ def _unwrap(analysis: dict) -> dict:
 
 def _clean_claim_text(text: str) -> str:
     s = str(text or "")
-    for rx in (_TIME_RE, _DUR_RE, _DIM_RE):
+    for rx in (_TIME_RE, _DUR_RE, _DIM_RE, _ANGLE_RE):
         s = rx.sub(" ", s)
     return s
 
