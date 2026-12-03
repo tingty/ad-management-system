@@ -29,7 +29,7 @@ from prompt_contract import build_prompt_contract, render_video_contract_block
 from media_spec_library import video_target as spec_video_target
 
 import imitate_creation_script as ics
-from imitate_creative_brief import validate_migration
+from imitate_creative_brief import validate_migration, normalize_timeline_to_target
 
 # 桥接前的合规闸门：创作脚本 C7 的 blocking_issues 必须为空（确认时已校验，这里二次确认）
 BRIDGE_VERSION = "imitate-render/1.2"
@@ -143,6 +143,12 @@ def build_render_snapshot(db: Session, job) -> dict:
         duration = 0
     if duration <= 0:
         return {"status": "blocked", "reason": "脚本未冻结目标制作时长，不能让模型自行填充"}
+    # V4.178/R03：存量已确认脚本（部署前生成，逐镜合计=原片时长）在出片前按冻结目标
+    # 归一化时间轴。只改时间分配不改画面/文案/结构角色，因此不绕过任何合规闸门；
+    # 前端没有时码编辑入口，这是让"确认后继续出片"可执行的唯一安全路径。
+    script, _timeline_normalized = normalize_timeline_to_target(script, duration)
+    c2 = script.get("C2") or {}
+    c3 = script.get("C3") or {}
     shots = list(c3.get("shots") or [])
     # 逐镜时间轴：有明确 tc_start/tc_end 时校验重叠与空隙；无论哪种形态都校验总时长。
     has_explicit_tc = bool(shots) and all(

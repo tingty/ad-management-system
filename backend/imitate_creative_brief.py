@@ -391,6 +391,93 @@ def parse_timecode(value) -> float:
     return sec
 
 
+def format_timecode(seconds: float) -> str:
+    """V4.178：非负秒 → HH:MM:SS:CC（末段百分秒），与 parse_timecode 4 段口径互逆。
+
+    用整数百分秒计算，避免浮点累加导致时码漂移；上游脚本本身就是这个形态。
+    """
+    try:
+        total_cs = int(round(float(seconds) * 100))
+    except (TypeError, ValueError):
+        raise ValueError("invalid_timecode_format")
+    if total_cs < 0:
+        raise ValueError("invalid_timecode_negative")
+    hours, rem = divmod(total_cs, 360000)
+    minutes, rem = divmod(rem, 6000)
+    secs, hundredths = divmod(rem, 100)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}:{hundredths:02d}"
+
+
+def normalize_timeline_to_target(script: Optional[dict], target_duration_sec,
+                                 *, tolerance: float = 0.5):
+    """V4.178：把逐镜时间轴按比例缩放到建单冻结的目标时长。
+
+    背景：视觉/文案模型稳定照抄原片时码（实测 6 镜合计 34.9s，目标 15s），
+    而前端没有时码编辑入口，报错文案「请修改脚本」无法执行。这里只重排时间轴，
+    不改画面提示词 / 结构角色 / 品牌合规内容，避免改变已确认脚本的创意实质。
+
+    - 只对 keep != False 的镜头生效；按原时长比例缩放，最后一镜吸收舍入误差，
+      保证逐镜合计精确等于目标，且连续无重叠/空隙。
+    - 同步 C2.shots 的 duration（成本与摘要读它），C1.target_duration_sec 不动。
+    - 任一镜头时码不可解析/非正、目标无效时返回 (原脚本, False)，由闸门给出原始原因，
+      绝不静默掩盖真正的脚本质量问题。
+    """
+    if not isinstance(script, dict):
+        return script, False
+    try:
+        target = round(float(target_duration_sec), 2)
+    except (TypeError, ValueError):
+        return script, False
+    if not math.isfinite(target) or target <= 0:
+        return script, False
+    c3 = script.get("C3") or {}
+    shots = [x for x in (c3.get("shots") or [])
+             if isinstance(x, dict) and x.get("keep") is not False]
+    if not shots:
+        return script, False
+    durations: list[float] = []
+    for sh in shots:
+        raw = sh.get("duration")
+        try:
+            if raw in (None, ""):
+                d = parse_timecode(sh.get("tc_end")) - parse_timecode(sh.get("tc_start") or 0)
+            else:
+                d = parse_timecode(raw)
+        except (TypeError, ValueError):
+            return script, False
+        if not math.isfinite(d) or d <= 0:
+            return script, False
+        durations.append(d)
+    total = round(sum(durations), 3)
+    if abs(total - target) <= tolerance:
+        return script, False
+    factor = target / total
+    scaled = [round(d * factor, 2) for d in durations[:-1]]
+    scaled.append(round(target - sum(scaled), 2))
+    if any(not math.isfinite(d) or d <= 0 for d in scaled):
+        return script, False
+    out = copy.deepcopy(script)
+    out_shots = list((out.get("C3") or {}).get("shots") or [])
+    c2_shots = [x for x in ((out.get("C2") or {}).get("shots") or [])
+                if isinstance(x, dict)]
+    c2_by_index = {x.get("index"): x for x in c2_shots}
+    cursor = 0.0
+    live = 0
+    for sh in out_shots:
+        if sh.get("keep") is False:
+            continue
+        dur = scaled[live]
+        sh["tc_start"] = format_timecode(cursor)
+        cursor = round(cursor + dur, 2)
+        sh["tc_end"] = format_timecode(cursor)
+        sh["duration"] = dur
+        c2_shot = c2_by_index.get(sh.get("index"))
+        if c2_shot is not None:
+            c2_shot["duration"] = dur
+        live += 1
+    return out, True
+
+
 def validate_timeline(script: Optional[dict], target_duration_sec: int = 0,
                       *, strict_total: bool = True) -> list[str]:
     """V4.173/R05：逐镜时码/工期校验（确认与出片共用同一口径）。

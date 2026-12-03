@@ -126,12 +126,17 @@ class TestRenderCompilationV4166(unittest.TestCase):
         self.assertEqual(3, out["duration"])
         self.assertIn("时长：3 秒", out["prompt"])
 
-    def test_11_duration_mismatch_blocked(self):
+    def test_11_duration_mismatch_normalized(self):
+        # V4.178：逐镜合计与目标不一致时按冻结目标重排时间轴，不再把已确认脚本拦在出片前。
+        # 只改时间分配，画面提示词与镜头数不变；无有效目标时长仍由 test_12 保证拦截。
         shots = [{"index": 1, "tc_start": 0, "tc_end": 3, "duration": 3,
                   "visual_prompt": "三秒镜头", "keep": True}]
         out = self._snapshot(_job(30), _row(shots))
-        self.assertEqual("blocked", out["status"])
-        self.assertIn("逐镜合计", out["reason"])
+        self.assertEqual("ok", out["status"], out.get("reason"))
+        self.assertEqual(30, out["plan"]["duration_sec"])
+        self.assertEqual(1, len(out["plan"]["shots"]))
+        self.assertEqual("三秒镜头", out["plan"]["shots"][0]["visual"])
+        self.assertEqual(30, out["meta"]["target_duration_sec"])
 
     def test_12_missing_target_duration_blocked(self):
         job = _job()

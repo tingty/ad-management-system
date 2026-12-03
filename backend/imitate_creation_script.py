@@ -28,7 +28,7 @@ from models import ImitateAnalysisScript, ImitateCreationScript
 from providers import get_llm_with_info, finalize_invocation
 from imitate_creative_brief import (
     fidelity_rules, migration_plan, normalize_product_brief, product_claim_issues,
-    shot_structure_role, validate_migration,
+    shot_structure_role, validate_migration, normalize_timeline_to_target,
 )
 
 FRAMEWORK_VERSION = "imitate-creation/1.2"
@@ -509,6 +509,12 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
         for issue in product_claim_issues(out, brief, analysis):
             if issue not in out["C7"]["blocking_issues"]:
                 out["C7"]["blocking_issues"].append(issue)
+    # V4.178/R01：模型照抄原片时码会使逐镜合计与建单冻结目标不符（实测 34.9s vs 15s），
+    # 而前端没有时码编辑入口。生成阶段就按目标重排时间轴，避免"确认通过、出片被拒"。
+    out, _timeline_normalized = normalize_timeline_to_target(
+        out, (out.get("C1") or {}).get("target_duration_sec") or 0)
+    if _timeline_normalized:
+        out["C8"]["estimated_cost"] = _cost_estimate(out["C3"]["shots"], spec)
     return {k: out[k] for k in C_KEYS}
 
 
@@ -524,10 +530,11 @@ def validate_for_confirm(script: dict, target_duration_sec: int = 0) -> list[str
         return ["SCRIPT_NOT_OBJECT"]
     _dur = target_duration_sec or (script.get("C1") or {}).get("target_duration_sec") or 0
     issues = validate_ready_to_render(script, target_duration_sec=_dur)
-    # V4.173/R05：确认前先做时码可解析/非正时长校验（合计一致性由出片精细校验负责），
-    # 避免 00:02.0 这类时码到 render 才 float 崩溃。
-    issues.extend(x for x in validate_timeline(script, _dur, strict_total=False)
-                  if x in ("TIMELINE_UNPARSABLE", "TIMELINE_NONPOSITIVE") or x.startswith(("TIMELINE_UNPARSABLE:", "TIMELINE_NONPOSITIVE:")))
+    # V4.178/R02：确认闸门与出片统一口径——时码可解析、非正时长、合计一致、首尾对齐、
+    # 无重叠/空隙全部在确认阶段拦截，不再让用户"确认通过后才在出片被拒"。
+    # 合计不一致的脚本已在 confirm_creation_script 入口按目标归一化，这里只做终检。
+    issues.extend(x for x in validate_timeline(script, _dur, strict_total=True)
+                  if str(x).startswith("TIMELINE_"))
     if isinstance(script, dict) and not ((script.get("C8") or {}).get("estimated_cost") or {}).get("amount"):
         issues.append("NO_COST_ESTIMATE")
     return issues
@@ -877,7 +884,12 @@ def confirm_creation_script(db: Session, job, *, fee_ack: bool = False) -> dict:
     # 旧共享数据带 needs_review 标记，不自动带入新费用确认；提示用户重新生成专属脚本。
     _legacy_warn = bool(legacy)
     req = getattr(job, "request_json", None) or {}
-    issues = validate_for_confirm(script, target_duration_sec=req.get("target_duration_sec") or 0)
+    # V4.178/R02：存量脚本（部署前生成、合计=原片时长）在确认入口按冻结目标归一化，
+    # 只改时间轴不改创意内容；归一化后重算幂等键，避免出片仍拿旧时长被拒。
+    _target = int(req.get("target_duration_sec") or
+                  (script.get("C1") or {}).get("target_duration_sec") or 0)
+    script, _normalized = normalize_timeline_to_target(script, _target)
+    issues = validate_for_confirm(script, target_duration_sec=_target)
     if issues:
         return {"status": "blocked", "reason": "创作脚本未通过确认闸门：" + "、".join(issues[:5]),
                 "issues": issues}
