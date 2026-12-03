@@ -39,8 +39,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   api, imitateVideoApi, ImitateTask, ImitateSource,
-  ImitateAnalysisScript, ImitateCreationScript, ImitateVideoSpec, extractVideoUrl,
-  downloadFile, fetchAuthBlob,
+  ImitateAnalysisScript, ImitateCreationScript, ImitateVideoSpec, ImitateModelReadiness,
+  extractVideoUrl, downloadFile, fetchAuthBlob,
 } from '../api'
 import {
   UiActionRow, UiButton, UiCard, UiCheckRow, UiFormRow, UiInput,
@@ -151,8 +151,13 @@ export default function ImitateVideo() {
   // V4.166/F09：按 job_id 记住任务选择，轮询刷新不跳到最新任务。
   const [selectedJobId, setSelectedJobId] = useState<string | null>(
     () => (typeof localStorage !== 'undefined' ? localStorage.getItem('imv_selected_job') : null))
+  // V4.176/方案A：loading 只表示「首屏尚无任务」，refreshing 表示已有任务时的后台静默刷新。
+  // 二者分离，避免轮询 / 建任务后的 load() 把整块任务卡片和五阶段流程替换成「加载中…」。
   const [loading, setLoading] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [msg, setMsg] = useState<Msg | null>(null)
+  // V4.176：模型就绪预检快照（只读）。页面加载与每次「开始创作」前刷新。
+  const [readiness, setReadiness] = useState<ImitateModelReadiness | null>(null)
 
   // 新建区状态
   const [tab, setTab] = useState<Tab>('url')
@@ -233,19 +238,36 @@ export default function ImitateVideo() {
   })
 
   // V4.164/F03：刷新列表默认清提示；出片失败后调用 load(true) 保留刚写入的真实错误。
-  const load = useCallback(async (preserveMsg = false) => {
-    setLoading(true)
+  // V4.176/方案A：已有任务一律走静默刷新——保留旧列表与五阶段流程，失败也不清空。
+  // 只有首屏（items 为空且尚未加载过）才显示整块「加载中…」占位。
+  const itemsRef = useRef<ImitateTask[]>([])
+  const load = useCallback(async (preserveMsg = false, silent = false) => {
+    const hasTasks = itemsRef.current.length > 0
+    const background = silent || hasTasks
+    if (background) setRefreshing(true)
+    else setLoading(true)
     try {
-      setItems(await imitateVideoApi.tasks())
+      const next = await imitateVideoApi.tasks()
+      itemsRef.current = next
+      setItems(next)
       if (!preserveMsg) setMsg(null)
     } catch (e: any) {
-      setMsg({ kind: 'err', text: e?.message || '任务列表加载失败' })
+      // 保留已渲染的任务列表与流程，只在顶部提示，界面不退回空白加载态。
+      setMsg({ kind: 'err', text: e?.message || '任务列表加载失败（已保留上次结果）' })
     } finally {
+      setRefreshing(false)
       setLoading(false)
     }
   }, [])
 
   useEffect(() => { void load() }, [load])
+
+  // V4.176：模型就绪预检（只读，不调用模型）。失败只留空快照，不阻断任何操作。
+  const refreshReadiness = useCallback(async () => {
+    try { setReadiness(await imitateVideoApi.modelReadiness()) }
+    catch { setReadiness(null) }
+  }, [])
+  useEffect(() => { void refreshReadiness() }, [refreshReadiness])
 
   // V4.154：媒体平台默认选中 Meta · Stories/Reels；规格由后端 media_spec_library 下发，
   // 前端不写死像素，只按平台/版位名称匹配默认项。
@@ -271,7 +293,8 @@ export default function ImitateVideo() {
     const hasActive = items.some(t => (typeof t.can_poll === 'boolean'
       ? t.can_poll : ACTIVE_STAGES.includes(t.stage || '')))
     if (!hasActive) return
-    const id = window.setInterval(() => { void load(true) }, 4000)
+    // V4.176/方案A：轮询走静默刷新，已有任务时不再隐藏五阶段流程。
+    const id = window.setInterval(() => { void load(true, true) }, 4000)
     return () => window.clearInterval(id)
   }, [items, load])
 
@@ -730,6 +753,9 @@ export default function ImitateVideo() {
   const createJob = async () => {
     if (!rightsAck) { setMsg({ kind: 'err', text: '请勾选权利声明' }); return }
     if (!targetSpecId) { setMsg({ kind: 'err', text: '请选择目标投放规格' }); return }
+    // V4.176：开始创作前刷新模型预检，让本次任务调用的模型状态可见。
+    // 预检不阻断建任务：产品链接解析可选、失败回退原片；必选链路的硬门在各服务端入口。
+    void refreshReadiness()
     // V4.172/R02：提交即冻结——取消在飞解析、递增序号，随后返回的结果不写入本次任务。
     submitFrozenRef.current = true
     if (analyzeTimerRef.current) { clearTimeout(analyzeTimerRef.current); analyzeTimerRef.current = null }
@@ -781,17 +807,20 @@ export default function ImitateVideo() {
       setProductDetailOpen(false)
       manualEditRef.current = { analysis: false, selling: false, audience: false }
       if (fileRef.current) fileRef.current.value = ''
-      await load()
+      // V4.176/方案A：建单成功即选中新任务并写入 localStorage，
+      // 保证流程区对准刚提交的任务，不受旧选中项影响；刷新走静默，不隐藏已有流程。
+      selectTask(r.job_id)
+      await load(false, true)
       // 提交即自动进入分析阶段：模型未就绪时后端返回 422，任务停在源视频阶段并保留原因。
       try {
         const a: any = await imitateVideoApi.analyze(r.job_id)
         setMsg({ kind: 'ok', text: a?.cached
           ? '任务已提交，命中缓存：分析与创作脚本将自动生成，稍后点击「确认生成」。'
           : '任务已提交，系统正在自动解析原视频并生成分析/创作脚本，完成后会显示「确认生成」。' })
-        await load()
+        await load(false, true)
       } catch (e: any) {
         setMsg({ kind: 'err', text: `任务已创建（${r.job_id}），但自动解析未启动：${e?.message || '模型未就绪'}。请在系统设置中测试对应模型后重试。` })
-        await load()
+        await load(true, true)
       }
     } catch (e: any) {
       submitFrozenRef.current = false   // 建单失败：解冻，用户输入与解析能力都保留
@@ -880,6 +909,25 @@ export default function ImitateVideo() {
   return (
     <div className="ui-page">
       {msg && <div className={`ui-message ${msg.kind === 'err' ? 'err' : 'ok'}`}>{msg.text}</div>}
+
+      {/* ---- V4.176：模型就绪预检（只读）---- */}
+      {readiness && (
+        <div className={`ui-message ${readiness.required_missing.length ? 'err' : 'ok'}`}>
+          <div>{readiness.hint}</div>
+          {readiness.required_missing.length > 0 && (
+            <details className="ui-script-details">
+              <summary>查看本次任务将调用的模型状态</summary>
+              <div className="ui-kv">
+                {readiness.items.map(i => (
+                  <MetaRow key={i.usage}
+                    label={`${i.label}${i.required ? '（必选）' : '（可选）'}`}
+                    value={`${i.ready ? '就绪' : '未就绪'} · ${i.model || i.provider || '—'}${i.reason ? ` · ${i.reason}` : ''}`} />
+                ))}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
 
       {/* ---- V4.172/界面简化：新建任务拆为「原视频 / 产品信息（可选）」两栏 ---- */}
       <UiCard title="新建任务" subtitle="提供原视频即可开始创作；产品信息可选，用于指定新产品。">
@@ -1094,10 +1142,11 @@ export default function ImitateVideo() {
       )}
 
       {/* ---- 任务列表：宽表改为纵向卡片 ---- */}
-      <UiCard title="任务列表" actions={<UiButton block onClick={() => void load()} disabled={loading}>{loading ? '刷新中…' : '刷新'}</UiButton>}>
-        {loading && <div className="ui-empty">加载中…</div>}
-        {!loading && items.length === 0 && <div className="ui-empty">暂无任务，请先在上方提交参考视频。</div>}
-        {!loading && items.length > 0 && (
+      <UiCard title="任务列表" actions={<UiButton block onClick={() => void load()} disabled={loading || refreshing}>{(loading || refreshing) ? '刷新中…' : '刷新'}</UiButton>}>
+        {/* V4.176/方案A：已有任务时始终渲染任务卡片与五阶段流程；刷新只更新按钮文案，不隐藏内容。 */}
+        {loading && items.length === 0 && <div className="ui-empty">加载中…</div>}
+        {!loading && !refreshing && items.length === 0 && <div className="ui-empty">暂无任务，请先在上方提交参考视频。</div>}
+        {items.length > 0 && (
           <div className="ui-task-list">
             {/* V4.166/F09：单流程区 + 轻量任务选择器；仍只渲染一条五阶段流程。 */}
             {visibleTask ? [visibleTask].map(t => (

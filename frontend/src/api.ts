@@ -1922,7 +1922,22 @@ export interface ImitateSource {
   probe_available?: boolean
 }
 
+// V4.176：模仿视频模型就绪预检（只读）。text/vision/copy/video 四类用途当前生效配置与未就绪原因。
+export interface ImitateModelReadiness {
+  items: {
+    usage: 'text' | 'vision' | 'copy' | 'video'; label: string; ready: boolean; reason: string
+    name?: string; provider?: string; model?: string; config_id?: number | null
+    last_test_ok?: boolean | null; required?: boolean; blocks?: string; note?: string
+  }[]
+  ready: boolean
+  missing: string[]
+  required_missing: string[]
+  hint: string
+}
+
 export const imitateVideoApi = {
+  // V4.176：页面加载 / 开始创作前预检，不调用模型、不产生费用、不阻断建任务。
+  modelReadiness: () => req<ImitateModelReadiness>('/api/imitate-video/model-readiness'),
   tasks: () => req<ImitateTask[]>('/api/imitate-video/tasks'),
   fetchSource: (url: string, name?: string) =>
     req<ImitateSource>('/api/imitate-video/source/fetch-url', {

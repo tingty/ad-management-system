@@ -66,7 +66,8 @@ class TestP0RecoveryV4164(unittest.TestCase):
             self.assertIn(token, self.page)
 
     def test_08_refresh_keeps_error(self):
-        self.assertIn("const load = useCallback(async (preserveMsg = false)", self.page)
+        # V4.176/方案A：load 增 silent 第二参，但 preserveMsg 仍是首参，语义未变。
+        self.assertIn("const load = useCallback(async (preserveMsg = false, silent = false)", self.page)
         self.assertIn("if (!preserveMsg) setMsg(null)", self.page)
         self.assertIn("await load(true)", self.page)
 

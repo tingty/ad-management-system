@@ -680,6 +680,12 @@ def landing_failure(result: dict) -> dict:
     if src == "llm" and not info.get("fallback"):
         return {}
     etype = str(info.get("error_type") or "")
+    # V4.176：source=invalid_response 但 error_type 漏标时（旧数据 / 未走 finalize 的调用点）
+    # 从这里兜底归类，避免前端只看到「模型调用未成功」；未知错误附上异常类型便于取证。
+    if not etype and src == "invalid_response":
+        etype = "invalid_response"
+    if not etype and info.get("exception_type"):
+        etype = "upstream"
     reason = ""
     if gate == "needs_input":
         etype = etype or "evidence_insufficient"
@@ -698,6 +704,10 @@ def landing_failure(result: dict) -> dict:
         if not reason:
             reason = ("模型未返回有效结果" if etype in ("invalid_response", "parse_error")
                       else "产品链接未通过真实模型分析")
+        # V4.176：未知错误附上异常类型（只含类型名，不含密钥 / 上游原文），便于定位。
+        exc_type = str(info.get("exception_type") or "")
+        if exc_type and etype not in ("invalid_response", "parse_error"):
+            reason = f"{reason}（异常：{exc_type[:40]}）"
     return {
         "error_type": etype or "analysis_failed",
         "reason": reason[:300],

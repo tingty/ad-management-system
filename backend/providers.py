@@ -1872,6 +1872,11 @@ def finalize_invocation(info: dict, llm: LLMProvider, parsed_ok: bool = True) ->
     else:
         info["fallback"] = False
         info["source"] = "llm" if parsed_ok else "invalid_response"
+        # V4.176：真实模型调用成功但返回内容不可解析时，必须显式写 error_type，
+        # 否则 landing_failure 读到空值，llm_error_text 只能返回「模型调用未成功」，
+        # 用户无法区分是 Key 失效、限流还是返回 JSON 非法。
+        if not parsed_ok and not info.get("error_type"):
+            info["error_type"] = "invalid_response"
     info["retries"] = int(getattr(llm, "retries", 0) or 0)
     if getattr(llm, "exception_type", ""):
         info["exception_type"] = str(getattr(llm, "exception_type"))

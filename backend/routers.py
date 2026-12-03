@@ -4720,6 +4720,19 @@ async def api_advertiser_report_export(connection_id: Optional[int] = None,
 # ============================================================
 # V4.145 · 模仿创作视频（骨架）
 # ============================================================
+@router.get("/imitate-video/model-readiness")
+def api_imitate_model_readiness(db: Session = Depends(get_db),
+                                _: User = Depends(require_roles(*ROLES))):
+    """V4.176：模仿视频四类模型就绪预检（只读，不调用模型、不产生费用）。
+
+    页面加载与点击「开始创作」前各查一次，提前告知用户哪条用途未通过测试、
+    去哪修；预检本身不拦截建任务，产品链接解析是可选增强，失败仍可用原片产品继续。
+    原片分析 / 创作脚本 / 出片三条必选链路的硬门仍在各自入口，不用 Mock 冒充成功。
+    """
+    from imitate_model_readiness import model_readiness
+    return model_readiness(db)
+
+
 @router.get("/imitate-video/tasks")
 async def api_imitate_video_tasks(db: Session = Depends(get_db),
                                   user: User = Depends(require_roles(*CAN_EDIT))):
