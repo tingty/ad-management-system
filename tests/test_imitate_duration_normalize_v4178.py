@@ -142,9 +142,13 @@ class TestGateAlignment(unittest.TestCase):
         creation = _read("backend/imitate_creation_script.py")
         render = _read("backend/imitate_render.py")
         self.assertIn("strict_total=True", creation)
-        self.assertIn("normalize_timeline_to_target(script, _target)", creation)
+        # V4.181：确认入口的时长归一化改由 script doctor 统一前移执行，
+        # doctor 内部仍调用 normalize_timeline_to_target，口径不变、覆盖面更大。
+        doctor = _read("backend/imitate_script_doctor.py")
+        self.assertIn("preflight_script(script, analysis=_analysis", creation)
         self.assertIn("normalize_timeline_to_target(script, duration)", render)
         self.assertIn("normalize_timeline_to_target(\n        out,", creation)
+        self.assertIn("normalized, changed = normalize_timeline_to_target(out, target)", doctor)
 
 
 class TestRenderBridge(unittest.TestCase):

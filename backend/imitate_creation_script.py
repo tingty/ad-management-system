@@ -779,6 +779,7 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
     script = normalize_creation(data, analysis=analysis, job=job, spec=spec, meta=emeta)
     meta = {
         "framework_version": FRAMEWORK_VERSION,
+        # V4.181：creation_context 先于预检构造，供 doctor 复用同一证据快照口径。
         "cache_key": cache_key,
         "analysis_script_id": sid,
         "model": str(info.get("model") or ""),
@@ -817,9 +818,34 @@ async def generate_and_store(db: Session, job, *, llm_pair=None) -> dict:
             },
         },
     }
+    # V4.181：生成出口预检闭环——确定性修复（时长/数字/文字）直接写回；
+    # 仅当仍有「内容类」问题（真实无证据数字/合规/fidelity）时，让文案模型
+    # 带修正指令重新生成脚本，最多 2 次；仍不通过则如实标记，不静默当成功。
+    # 重生成只调 copy 文本模型，不触碰任何视频付费字段。
+    from imitate_script_doctor import preflight_script, doctor_summary
+    _dur = int(req.get("target_duration_sec") or (spec or {}).get("target_duration_sec") or 0)
+    doctor = preflight_script(script, analysis=analysis, req=req, meta=meta,
+                              target_duration_sec=_dur, regen_attempts=0)
+    _regen_max = 2
+    while doctor["status"] == "needs_regenerate" and int(doctor["regen_attempts"]) < _regen_max:
+        retry_text = user_text + "\n\n" + "\n".join(doctor["regen_hints"])
+        data2, reason2, info2 = await _summarize(_CREATION_SYSTEM, retry_text, llm_pair)
+        if not data2:
+            break
+        script = normalize_creation(data2, analysis=analysis, job=job, spec=spec, meta=emeta)
+        doctor = preflight_script(script, analysis=analysis, req=req, meta=meta,
+                                  target_duration_sec=_dur,
+                                  regen_attempts=int(doctor["regen_attempts"]) + 1)
+    script = doctor["script"]
+    meta["script_doctor"] = doctor_summary(doctor)
+    # 预检终态如实随脚本冻结：needs_regenerate 表示重生成 2 次仍有内容问题，
+    # blocked 表示环境/配置问题；确认区据此提示人工核对，不冒充「可直接出片」。
+    meta["preflight_status"] = str(doctor["status"])
     # V4.174/R09：写任务专属行，分析行保持不可变；不同任务不再互相覆盖。
     out = _write_creation_for_job(db, job, sid, script=script, meta=meta, status="ready")
-    return {**out, "status": "ok", "cached": False}
+    return {**out, "status": "ok", "cached": False,
+            "preflight_status": str(doctor["status"]),
+            "preflight_fixed": [str(x.get("code") or "") for x in doctor["fixed"]]}
 
 
 def revise_creation_script(db: Session, job, *, patch: dict, note: str = "",
@@ -888,12 +914,29 @@ def confirm_creation_script(db: Session, job, *, fee_ack: bool = False) -> dict:
     # 只改时间轴不改创意内容；归一化后重算幂等键，避免出片仍拿旧时长被拒。
     _target = int(req.get("target_duration_sec") or
                   (script.get("C1") or {}).get("target_duration_sec") or 0)
-    script, _normalized = normalize_timeline_to_target(script, _target)
+    # V4.181：确认入口用 doctor 做完整确定性预检（时长/无证据数字/文字一次修齐），
+    # 只做自动修复、不在此同步重生成（重生成是异步 worker 的职责）。
+    # 存量脚本因此不必等出片才逐道撞闸门；内容类违规仍如实拦截并给可执行指引。
+    from imitate_script_doctor import preflight_script, doctor_summary
+    _src_row = _analysis_row(db, job, str((job.result_json or {}).get("analysis_script_id") or ""))
+    _analysis = (_src_row.script_json if _src_row and _src_row.script_json else {})
+    _doctor = preflight_script(script, analysis=_analysis, req=req,
+                               meta=payload.get("meta_json") or {},
+                               target_duration_sec=_target, regen_attempts=0)
+    script = _doctor["script"]
     issues = validate_for_confirm(script, target_duration_sec=_target)
+    # 把 doctor 没能自动修的「内容类」问题并入确认闸门，给一体化指引，
+    # 避免「确认通过、出片才被拒」的断裂（V4.177–V4.180 反复出现的根因）。
+    _regen_reasons = [f"{x['code']}：{x['reason']}" for x in _doctor["issues"]
+                      if x.get("action") == "regenerate"]
+    if _regen_reasons and not issues:
+        issues = _regen_reasons
     if issues:
         return {"status": "blocked", "reason": "创作脚本未通过确认闸门：" + "、".join(issues[:5]),
-                "issues": issues}
+                "issues": issues, "preflight_status": str(_doctor["status"]),
+                "retry_action": "重试生成脚本（将自动带上预检修正指令）；或到出片区直接点「继续出片」自动修复"}
     meta = dict(payload.get("meta_json") or {})
+    meta["script_doctor"] = doctor_summary(_doctor)
     # V4.174/R09：旧共享数据首次确认会迁到任务专属行，若用行自身 ID 做幂等键，
     # 迁移前后会出现两个键，导致重复确认/重复计费。锚点固定为分析脚本 ID。
     a_sid = str(getattr(row, "source_analysis_script_id", "") or
