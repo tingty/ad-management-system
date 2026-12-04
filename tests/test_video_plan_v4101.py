@@ -31,8 +31,10 @@ ADMIN_PWD = "TestPwd123"
 class TestVideoPlanPromptWiring(unittest.TestCase):
     def test_01_plan_prompt_has_framework_and_five_beats(self):
         sys_prompt = routers._CW_VIDEO_PLAN_SYS
-        for token in ("framework", "frames", "sound_design", "0-3s 钩子", "3-6s 痛点放大",
-                      "6-10s 方案演示", "10-13s 证据证明", "13-15s CTA 收口", "regenerate=true"):
+        # V4.185：五段时码改为按 target_duration_beats 动态生成，不再写死 0-15s。
+        for token in ("framework", "frames", "sound_design", "钩子（反差动作/结果前置，不用空镜）",
+                      "痛点放大", "方案演示", "证据证明", "CTA 收口", "regenerate=true",
+                      "payload.target_duration_sec", "payload.target_duration_beats"):
             self.assertIn(token, sys_prompt)
 
     def test_02_plan_request_supports_regeneration(self):

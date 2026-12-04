@@ -627,7 +627,7 @@ _CW_VIDEO_PLAN_SYS = (
     "{\"reply\": \"给用户的自然语言回复（建议 / 已做的调整 / 下一步），中文，≤120字\","
     " \"plan\": {"
     "   \"mode\": \"text_to_video | image_to_video\","
-    "   \"duration_sec\": 15,"
+    "   \"duration_sec\": 15（占位示例，实际填 payload.target_duration_sec 的值）,"
     "   \"aspect\": \"9:16 | 1:1 | 16:9\","
     "   \"voiceover\": \"none | narration | tts\","
     "   \"framework\": \"aida|pas|bab|hso|4p|contrast_proof|scene|social_proof|scarcity 之一\","
@@ -637,17 +637,19 @@ _CW_VIDEO_PLAN_SYS = (
     "   \"frames\": {\"hook\": \"钩子段\", \"pain\": \"痛点段\", \"solution\": \"方案段\", \"proof\": \"证据段\", \"cta\": \"收口段\"},"
     "   \"sound_design\": \"音效/BGM/旁白节奏建议（静音浏览也要能理解主动作）\","
     "   \"shots\": ["
-    "     {\"idx\": 1, \"t\": \"0-3s\", \"shot\": \"镜头方式(image_to_video|source_video|motion_graphics|scene_3d|text_to_video)\","
+    "     {\"idx\": 1, \"t\": \"0-Xs（占位示例，实际按 payload.target_duration_beats 填写）\", \"shot\": \"镜头方式(image_to_video|source_video|motion_graphics|scene_3d|text_to_video)\","
     "      \"visual\": \"画面描述（动作/主体/场景，必须可动态呈现）\", \"text\": \"叠加字幕\", \"vo\": \"旁白文案\","
     "      \"camera\": \"运镜（如手持跟随/推近/环绕）\", \"motion\": \"主体运动/转场\"},"
     "     {\"idx\": 2, ...}, {\"idx\": 3, ...}, {\"idx\": 4, ...}"
     "   ],"
-    "   \"deliverables\": [\"15s 主片\", \"6s 剪辑版\", \"首帧封面图\"],"
+    "   \"deliverables\": [\"目标时长主片\", \"剪辑版\", \"首帧封面图\"],"
     "   \"note\": \"制作须知（合规/节奏/音乐方向）\""
     " }}"
-    "要求：shots 默认 4 镜覆盖 15 秒；必须把所选framework映射为具体五段节奏："
-    "0-3s 钩子（反差动作/结果前置，不用空镜）→ 3-6s 痛点放大 → 6-10s 方案演示 → "
-    "10-13s 证据证明 → 13-15s CTA 收口（产品定格 + 叠加位意图）；"
+    "要求：duration_sec 必须严格等于 payload.target_duration_sec（用户在界面选择的目标时长，"
+    "15 或 30 秒），不得自作主张改成 15 秒或厂商默认；shots 的时码必须完整覆盖 0 到目标时长，"
+    "按 payload.target_duration_beats 给出的五段时码区间分配镜头，不得只覆盖前 15 秒；"
+    "必须把所选framework映射为具体五段节奏：钩子（反差动作/结果前置，不用空镜）→ 痛点放大 → "
+    "方案演示 → 证据证明 → CTA 收口（产品定格 + 叠加位意图）；"
     "frames 与 shots 必须一一对应，sound_design 给出可执行的节奏与音频建议；"
     "每镜 visual 必须描述真实可生成的动态画面，camera/motion 要具体到运镜与转场，不能只是静态图；"
     "可按对话微调节奏/卖点/时长；若 payload 给出 user_brief，则以其中确认的框架、钩子与节奏为准；"
@@ -1136,6 +1138,66 @@ async def api_cw_routes(req: CWRoutesRequest, db: Session = Depends(get_db),
 
 
 # ----------------------------- V4.66 创意工作台 · 视频素材创作区（对话式分镜 + 生成） -----------------------------
+# V4.185：目标时长以用户在「视频创意规划」填写的 options.duration 为唯一事实源。
+# 五段/四镜节奏按 15 秒基准等比缩放，末段吸收取整误差，保证时码覆盖完整目标时长。
+_CW_BEAT_BASE = {
+    4: [3, 5, 4, 3],     # 15s 四镜兜底：0-3 / 3-8 / 8-12 / 12-15
+    5: [3, 3, 4, 3, 2],  # 15s 五段节奏：钩子/痛点/方案/证据/CTA
+}
+
+
+def cw_target_duration(options: Optional[dict]) -> int:
+    """从选项解析目标时长；缺省 15，钳制到 [5,300]。不再被模型返回值覆盖。"""
+    try:
+        d = int((options or {}).get("duration") or 15)
+    except (TypeError, ValueError):
+        d = 15
+    return max(5, min(300, d))
+
+
+def cw_duration_beats(duration_sec, count: int = 5) -> list[str]:
+    """把基准节奏等比缩放到目标时长，返回时码列表（如 30s 五段 → 0-6/6-12/12-20/20-26/26-30s）。"""
+    d = cw_target_duration({"duration": duration_sec})
+    base = _CW_BEAT_BASE.get(count, _CW_BEAT_BASE[5])
+    baseline = sum(base)
+    spans = [max(1, int(d * b / baseline)) for b in base[:-1]]
+    spans.append(d - sum(spans))  # 末段吸收取整误差，总和精确 = d
+    beats, t = [], 0
+    for s in spans:
+        beats.append(f"{t}-{t + s}s")
+        t += s
+    return beats
+
+
+def _rescale_shot_timecodes(shots: list, target_duration: int) -> None:
+    """就地等比拉伸分镜时码：仅当模型时码的最大结束时间明显没覆盖目标时长（差 >1s）时缩放。
+
+    解析 "0-3s" / "3-8s" 形式，按 target/current 比例缩放所有起止秒并重写；末镜吸收误差
+    精确落到 target_duration。解析失败或已覆盖目标的时码一律不动，避免破坏模型正常节奏。
+    """
+    parsed = []
+    for s in shots:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*s", str(s.get("t") or ""))
+        if not m:
+            return  # 有无法解析的时码就整批跳过，不做部分拉伸
+        parsed.append((float(m.group(1)), float(m.group(2))))
+    if not parsed:
+        return
+    current_end = max(end for _, end in parsed)
+    if current_end <= 0 or target_duration - current_end <= 1:
+        return  # 已覆盖目标（或异常），不动
+    ratio = target_duration / current_end
+    rewritten, prev_end = [], 0.0
+    for i, (start, end) in enumerate(parsed):
+        new_start = prev_end if i else round(start * ratio, 1)
+        new_end = (float(target_duration) if i == len(parsed) - 1
+                   else round(end * ratio, 1))
+        rewritten.append(f"{new_start:g}-{new_end:g}s")
+        prev_end = new_end
+    for s, tc in zip(shots, rewritten):
+        s["t"] = tc
+
+
 def _mini_model_info(info: dict) -> ModelInfo:
     """从调用快照构造 ModelInfo（仅含非敏感字段）。"""
     return ModelInfo(**{k: info.get(k) for k in
@@ -1164,6 +1226,9 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
         f"{'用户' if m.role == 'user' else '助手'}: {m.content}"
         for m in (req.messages or []) if m.content and m.content.strip()
     )
+    # V4.185：目标时长以用户选择为唯一事实源，显式注入提示词，模型不得回退到 15 秒。
+    target_duration = cw_target_duration(req.options)
+    target_beats = cw_duration_beats(target_duration, 5)
     payload = {
         "analysis": analysis,
         "platform": platform,
@@ -1172,6 +1237,8 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
         "current_plan": current_plan,
         "conversation": convo,
         "language": lang,
+        "target_duration_sec": target_duration,
+        "target_duration_beats": target_beats,
         # V4.101：框架化规划 / 换一批 / 用户确认 brief
         "framework": fw["key"],
         "framework_label": fw["label"],
@@ -1195,7 +1262,7 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
     plan = parsed.get("plan") or {}
     reply = str(parsed.get("reply") or "").strip()
 
-    # 兜底：未返回有效分镜时，给一份基于分析的 15 秒四镜默认模板（可在对话框继续微调）
+    # 兜底：未返回有效分镜时，给一份按用户目标时长生成的四镜默认模板（可在对话框继续微调）
     if not plan.get("shots"):
         a = (analysis.get("analysis") if isinstance(analysis.get("analysis"), dict) else analysis) or {}
         product = a.get("product") or analysis.get("title") or "产品"
@@ -1205,24 +1272,36 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
                                                or a.get("sellingPoints") or [])
                  if str(x or "").strip()][:2]
         support = facts[0] if facts else "页面已明示的核心价值"
+        # V4.185：兜底四镜时码按目标时长等比生成，末镜吸收误差覆盖到目标时长终点。
+        fb_beats = cw_duration_beats(target_duration, 4)
+        visuals = [
+            f"{product} 使用场景中的自然动作特写",
+            f"{product} 核心功能连续演示，动作自然衔接",
+            "页面已确认的价值点以简洁画面呈现，不出现评分或数量角标",
+            f"{product} Logo ＋ 收口画面（仅使用已确认的品牌标识）",
+        ]
+        texts = ["真实使用场景", support, support, "了解更多"]
+        vos = ["看看实际效果", "看看它如何完成这个任务", "信息来自产品页面", "了解更多"]
+        cameras = ["手持跟随推近", "俯拍＋特写", "定格推近", "拉远收尾"]
+        motions = ["主体入画", "功能演示循环", "信息画面淡入", "品牌定格"]
+        shots = [
+            {"idx": i + 1, "t": fb_beats[i], "shot": "text_to_video", "visual": visuals[i],
+             "text": texts[i], "vo": vos[i], "camera": cameras[i], "motion": motions[i]}
+            for i in range(4)
+        ]
         plan = {
             "mode": "text_to_video",
-            "duration_sec": 15,
+            "duration_sec": target_duration,
             "aspect": "9:16",
             "voiceover": (req.options or {}).get("voiceover", "none"),
             "hook": f"看清{product}在这一步的不同",
             "cta": "了解它如何做到",
-            "shots": [
-                {"idx": 1, "t": "0-3s", "shot": "text_to_video", "visual": f"{product} 使用场景中的自然动作特写", "text": "真实使用场景", "vo": "看看实际效果", "camera": "手持跟随推近", "motion": "主体入画"},
-                {"idx": 2, "t": "3-8s", "shot": "text_to_video", "visual": f"{product} 核心功能连续演示，动作自然衔接", "text": support, "vo": "看看它如何完成这个任务", "camera": "俯拍＋特写", "motion": "功能演示循环"},
-                {"idx": 3, "t": "8-12s", "shot": "text_to_video", "visual": "页面已确认的价值点以简洁画面呈现，不出现评分或数量角标", "text": support, "vo": "信息来自产品页面", "camera": "定格推近", "motion": "信息画面淡入"},
-                {"idx": 4, "t": "12-15s", "shot": "text_to_video", "visual": f"{product} Logo ＋ 收口画面（仅使用已确认的品牌标识）", "text": "了解更多", "vo": "了解更多", "camera": "拉远收尾", "motion": "品牌定格"},
-            ],
-            "deliverables": ["15s 主片", "6s 剪辑版", "首帧封面图"],
+            "shots": shots,
+            "deliverables": [f"{target_duration}s 主片", "剪辑版", "首帧封面图"],
             "note": "通用模板（草案）：未配置 / 未返回视频分镜，已移除所有未经页面确认的数字承诺；在对话框继续微调。",
         }
         if not reply:
-            reply = "已基于产品分析生成一份默认 15 秒四镜分镜；告诉我你想强调的卖点或平台打法，我帮你微调。"
+            reply = f"已基于产品分析生成一份默认 {target_duration} 秒四镜分镜；告诉我你想强调的卖点或平台打法，我帮你微调。"
 
     # V4.101：把用户确认的框架 / brief 回填进 plan，供结果展示与出片提示词消费
     if not plan.get("framework") and fw_key:
@@ -1234,6 +1313,13 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
     plan["platform"] = platform
     plan["options"] = req.options or {}
     plan["reference_image"] = req.reference_image or ""
+    # V4.185：用户显式选了时长就以它为准，纠正模型照抄 15 秒的返回。
+    # 时码只在模型输出明显没覆盖到目标时长（如照抄 15s 时码却选了 30s）时等比拉伸，
+    # 保留模型的相对节奏比例；能正常解析且已覆盖的时码一律不动。
+    if (req.options or {}).get("duration"):
+        plan["duration_sec"] = target_duration
+        plan["deliverables"] = [f"{target_duration}s 主片", "剪辑版", "首帧封面图"]
+        _rescale_shot_timecodes(plan.get("shots") or [], target_duration)
     # V4.82：分镜必须过证据 / 限定审计。先做一次保守修复，修不掉的明确标 generation_blocked
     a0 = (analysis.get("analysis") if isinstance(analysis.get("analysis"), dict) else analysis) or {}
     plan, claim_audit, repaired = repair_video_plan(
@@ -1710,7 +1796,11 @@ def _cw_video_request_build(req: CWVideoGenerateRequest, db: Session) -> dict:
         if s.get("motion"): seg += f"（动作/转场：{s['motion']}）"
         if s.get("vo"): seg += f"（旁白：{s['vo']}）"
         seg_lines.append(seg)
-    duration = int(plan.get("duration_sec") or options.get("duration") or 15)
+    # V4.185：目标时长以用户在「视频创意规划」填写的值为唯一事实源。
+    # 旧逻辑 plan 优先会在模型照抄 15 秒时覆盖用户选的 30 秒；改为选项优先，plan 仅作旧数据回退。
+    explicit_duration = options.get("duration")
+    duration = (cw_target_duration(options) if explicit_duration
+                else int(plan.get("duration_sec") or 15))
 
     # V4.94 阶段三：视觉复核开关随任务冻结；默认开启，options.vision_audit=false 可关闭。
     _va = options.get("vision_audit")

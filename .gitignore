@@ -29,6 +29,9 @@ backend/uploads/
 backend/.bootstrap_credentials
 .bootstrap_credentials
 
+# ===== WorkBuddy 项目数据（非交付代码，不入库） =====
+.workbuddy/
+
 # ===== 系统 / IDE =====
 .DS_Store
 Thumbs.db

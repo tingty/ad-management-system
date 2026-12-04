@@ -63,7 +63,7 @@ const ASPECT_OPTS = [
   { v: '1:1', label: '方版 1:1' },
   { v: '16:9', label: '横版 16:9' },
 ]
-const DURATION_OPTS = [5, 10, 15]
+const DURATION_OPTS = [5, 10, 15, 30]
 
 function fileUrl(u?: string) {
   if (!u) return ''
