@@ -1455,6 +1455,12 @@ def _classify_error(exc: Exception) -> str:
         return "auth"
     if "429" in text or "rate" in text:
         return "rate_limit"
+    # V4.187：402 / insufficient_balance 是「账户没钱」，不是笼统的上游错误。
+    # 线上实测 DeepSeek 余额不足被归为 upstream，用户只看到「模型服务返回错误」，
+    # 无法一键定位到充值；单独归类让报错可直接执行。
+    if ("402" in text or "insufficient" in text or "balance" in text
+            or "余额" in text or "billing" in text or "quota" in text):
+        return "insufficient_balance"
     if "connect" in name or "network" in name:
         return "network"
     return "upstream"
@@ -1934,6 +1940,8 @@ LLM_ERROR_TEXT = {
     "auth": ("模型鉴权失败（401 / 403）",
              "到「系统设置 → 大模型配置」检查 API Key 与 Base URL，重新点测试连通性"),
     "rate_limit": ("模型限流（429）", "稍后重试，或换一条额度更充足的配置"),
+    "insufficient_balance": ("模型账户余额不足（402）",
+                             "到模型厂商控制台充值（如 DeepSeek 平台），或改用另一条余额充足的配置并重新测试连通性"),
     "timeout": ("模型调用超时", "稍后重试；频繁超时请换更快的模型或检查出口网络"),
     "network": ("无法连接模型服务", "检查 Base URL、代理与服务器出网策略"),
     "upstream": ("模型服务返回错误", "查看该配置「最近一次测试」的 HTTP 状态与报错"),

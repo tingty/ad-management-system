@@ -2,6 +2,23 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.187 大模型报错归因：402 余额不足单独归类
+**发布日期**：2026-12-04 11:50
+**变更类型**：新增 / 修复
+**涉及模块**：大模型配置、模型调用归因、后端接口、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：V4.186 上线后用户截图显示导演如实报「上游模型服务调用失败（upstream）」，但仍无法一键定位根因。登录线上真实排查：analysis 用途唯一启用的 DeepSeek（id=13，`deepseek-flash`）连通测试返回 HTTP 402 `insufficient_balance_error`，即**账户余额不足**；备用 qwen-plus（id=11）测试 200 可用但被停用且未勾 analysis。根因是 `_classify_error` 把 402 / insufficient_balance 归为笼统 upstream，用户只看到「模型服务返回错误」，无法知道要去充值。本版把余额不足独立归类并给可执行建议；线上模型配置切换属账户与费用决策，单列方案交用户确认，不在代码版本内改动。
+**更新要点**
+- 【修复】`providers._classify_error()` 新增 `insufficient_balance` 分类：HTTP 402、`insufficient_balance`、`balance`、`billing`、`quota`、`余额` 等命中即归类，不再落入笼统 upstream。
+- 【新增】`LLM_ERROR_TEXT` 新增 `insufficient_balance` 人话原因「模型账户余额不足（402）」与处理建议「到模型厂商控制台充值，或改用另一条余额充足的配置并重新测试连通性」。
+- 【说明】既有 auth/rate_limit/timeout/network/upstream 分类不变；本版只增加余额不足分支，不改模型选择、连通测试与出片链路。
+**本次优化与更改的功能 / 模块**
+- 【修复】大模型调用归因：402 余额不足从笼统 upstream 中分离，报错可直接执行。
+- 【优化】错误文案：余额不足给出充值 / 换配置的明确动作，缩短线上排障路径。
+**影响范围**
+- 仅影响 `providers.py` 的异常分类与错误文案映射；模型选择、连通测试、规划 / 出片链路行为不变。原有错误类型（auth/rate_limit/timeout/network/upstream/invalid_response）归类不变。线上 analysis 配置仍为余额不足的 DeepSeek，需用户充值或授权切换到备用配置后业务才恢复，代码版本本身不自动改配置。
+**验证**
+- 专项 `test_model_balance_error_v4187` 5 项全过（402 归类、余额关键词、既有分类不变、文案可执行、线上真实错误片段命中）；归因回归 `test_imitate_model_attribution_v4176` 与 `test_cw_plan_feedback_v4186` 共 25 项通过；全量回归、前端 build、发版 `--sync` + 独立 `--check` 通过。线上证据：DeepSeek 连通测试 HTTP 402 `insufficient_balance_error`，qwen-plus 测试 HTTP 200。
+
 ## V4.186 创意工作台：对话式策划微调失效修复（失败如实化 + 微调闭环）
 **发布日期**：2026-12-04 10:45
 **变更类型**：新增 / 修复
