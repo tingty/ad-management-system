@@ -204,7 +204,12 @@ export default function VideoStudio({ analysis, platform, referenceImage, onRefe
       })
       const next = [...msgs]
       if (r?.reply) next.push({ role: 'assistant', content: r.reply })
-      setState(s => ({ ...s, messages: next, plan: r?.plan || s.plan, modelInfo: r?.model_info || s.modelInfo, videoModel: r?.video_model_info || s.videoModel, outputAspect: r?.output_aspect || s.outputAspect, planning: false, error: '' }))
+      // V4.186：导演模型未正常处理微调时，如实标红提示，不用兜底方案冒充调整结果。
+      const degraded = Boolean(r?.planning_degraded)
+      const degradeMsg = degraded
+        ? `导演未能处理本次微调（${r?.planning_degraded_reason || '模型未就绪'}）：当前为上一版/通用草案，你刚才的要求未生效。请到「大模型配置」检查 analysis 用途模型连通性后重试。`
+        : ''
+      setState(s => ({ ...s, messages: next, plan: degraded ? (s.plan || r?.plan) : (r?.plan || s.plan), modelInfo: r?.model_info || s.modelInfo, videoModel: r?.video_model_info || s.videoModel, outputAspect: r?.output_aspect || s.outputAspect, planning: false, error: degradeMsg }))
     } catch (e: any) {
       setState(s => ({ ...s, error: '分镜规划失败：' + (e?.message || ''), planning: false }))
     }
@@ -254,9 +259,14 @@ export default function VideoStudio({ analysis, platform, referenceImage, onRefe
       })
       const next = [...msgs]
       if (r?.reply) next.push({ role: 'assistant', content: r.reply })
-      const newPlan = r?.plan || plan
-      setState(s => ({ ...s, messages: next, plan: newPlan, modelInfo: r?.model_info || s.modelInfo, videoModel: r?.video_model_info || s.videoModel, outputAspect: r?.output_aspect || s.outputAspect, planning: false, error: '' }))
-      if (newPlan && newPlan.shots?.length) {
+      // V4.186：降级时保留上一版方案，且绝不拿兜底草案去提交出片（避免按错误脚本扣费）。
+      const degraded = Boolean(r?.planning_degraded)
+      const newPlan = degraded ? plan : (r?.plan || plan)
+      const degradeMsg = degraded
+        ? `导演未能处理本次微调（${r?.planning_degraded_reason || '模型未就绪'}）：已保留上一版方案，未提交出片。请检查 analysis 模型后重试。`
+        : ''
+      setState(s => ({ ...s, messages: next, plan: newPlan, modelInfo: r?.model_info || s.modelInfo, videoModel: r?.video_model_info || s.videoModel, outputAspect: r?.output_aspect || s.outputAspect, planning: false, error: degradeMsg }))
+      if (!degraded && newPlan && newPlan.shots?.length) {
         if (!onSubmitJob) {
           setState(s => ({ ...s, planning: false, error: '出片入口尚未就绪，请从创意工作台第三步提交' }))
           return

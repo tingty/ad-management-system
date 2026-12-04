@@ -627,7 +627,7 @@ _CW_VIDEO_PLAN_SYS = (
     "{\"reply\": \"给用户的自然语言回复（建议 / 已做的调整 / 下一步），中文，≤120字\","
     " \"plan\": {"
     "   \"mode\": \"text_to_video | image_to_video\","
-    "   \"duration_sec\": 15（占位示例，实际填 payload.target_duration_sec 的值）,"
+    "   \"duration_sec\": 15,"
     "   \"aspect\": \"9:16 | 1:1 | 16:9\","
     "   \"voiceover\": \"none | narration | tts\","
     "   \"framework\": \"aida|pas|bab|hso|4p|contrast_proof|scene|social_proof|scarcity 之一\","
@@ -637,7 +637,7 @@ _CW_VIDEO_PLAN_SYS = (
     "   \"frames\": {\"hook\": \"钩子段\", \"pain\": \"痛点段\", \"solution\": \"方案段\", \"proof\": \"证据段\", \"cta\": \"收口段\"},"
     "   \"sound_design\": \"音效/BGM/旁白节奏建议（静音浏览也要能理解主动作）\","
     "   \"shots\": ["
-    "     {\"idx\": 1, \"t\": \"0-Xs（占位示例，实际按 payload.target_duration_beats 填写）\", \"shot\": \"镜头方式(image_to_video|source_video|motion_graphics|scene_3d|text_to_video)\","
+    "     {\"idx\": 1, \"t\": \"0-3s\", \"shot\": \"镜头方式(image_to_video|source_video|motion_graphics|scene_3d|text_to_video)\","
     "      \"visual\": \"画面描述（动作/主体/场景，必须可动态呈现）\", \"text\": \"叠加字幕\", \"vo\": \"旁白文案\","
     "      \"camera\": \"运镜（如手持跟随/推近/环绕）\", \"motion\": \"主体运动/转场\"},"
     "     {\"idx\": 2, ...}, {\"idx\": 3, ...}, {\"idx\": 4, ...}"
@@ -652,7 +652,12 @@ _CW_VIDEO_PLAN_SYS = (
     "方案演示 → 证据证明 → CTA 收口（产品定格 + 叠加位意图）；"
     "frames 与 shots 必须一一对应，sound_design 给出可执行的节奏与音频建议；"
     "每镜 visual 必须描述真实可生成的动态画面，camera/motion 要具体到运镜与转场，不能只是静态图；"
-    "可按对话微调节奏/卖点/时长；若 payload 给出 user_brief，则以其中确认的框架、钩子与节奏为准；"
+    "V4.186 微调硬要求：payload.conversation 中用户最后一条要求与 payload.prompt_hint（补充出片提示词）"
+    "必须逐条落实——用户点名的场景/人物/动作/对比/氛围（如前后对比、家人互动、光线明亮、家具布置）"
+    "必须写进对应镜头的 visual/描述并在 reply 里逐条说明改了什么；只回一句泛泛的『已微调』视为未执行。"
+    "微调时 payload.current_plan 是上一版方案，必须在其基础上增量修订，保留用户未要求改动的镜头，"
+    "不得整份重写成通用模板；若用户要求与 current_plan 冲突，以用户最新要求为准。"
+    "若 payload 给出 user_brief，则以其中确认的框架、钩子与节奏为准；"
     "若 regenerate=true，必须换一套完全不同的框架或钩子，不得复述 current_plan；"
     "不要编造产品未提及的事实；信息不足时给合理默认。\n"
     "V4.82 硬约束：必须严格遵守 payload.evidence_contract。字幕 / 旁白 / 钩子 / CTA 中"
@@ -1236,6 +1241,9 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
         "options": req.options or {},
         "current_plan": current_plan,
         "conversation": convo,
+        # V4.186：对话式策划必须显式消费「补充出片提示词」，否则用户在页面填的场景/人物要求
+        # 只进生成链路、不进分镜规划，导演无从据此微调。
+        "prompt_hint": str((req.options or {}).get("prompt_hint") or "").strip(),
         "language": lang,
         "target_duration_sec": target_duration,
         "target_duration_beats": target_beats,
@@ -1262,8 +1270,23 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
     plan = parsed.get("plan") or {}
     reply = str(parsed.get("reply") or "").strip()
 
+    # V4.186：真实模型调用失败（上游错误 / 回退 Mock / 返回不可解析）时，
+    # 必须如实标记「导演没有处理本次微调」，不能用兜底方案伪装成导演已回复。
+    degraded_reason = str(info.get("error_type") or "").strip()
+    degraded = bool(
+        info.get("fallback") or info.get("source") in ("mock", "invalid_response")
+        or degraded_reason or not plan.get("shots")
+    )
+    if not degraded_reason:
+        degraded_reason = str(info.get("exception_type") or "planning_unavailable")
+
     # 兜底：未返回有效分镜时，给一份按用户目标时长生成的四镜默认模板（可在对话框继续微调）
     if not plan.get("shots"):
+        # V4.186：微调失败不得把用户已有的精细方案重置成通用四镜；保留上一版并标注未处理。
+        if current_plan and isinstance(current_plan, dict) and current_plan.get("shots"):
+            plan = json.loads(json.dumps(current_plan, ensure_ascii=False))
+        else:
+            plan = {}
         a = (analysis.get("analysis") if isinstance(analysis.get("analysis"), dict) else analysis) or {}
         product = a.get("product") or analysis.get("title") or "产品"
         # V4.82 / N01 + A06 + A07：兜底模板不得自带评分、用户数与"三步完成"这类
@@ -1289,18 +1312,35 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
              "text": texts[i], "vo": vos[i], "camera": cameras[i], "motion": motions[i]}
             for i in range(4)
         ]
-        plan = {
-            "mode": "text_to_video",
-            "duration_sec": target_duration,
-            "aspect": "9:16",
-            "voiceover": (req.options or {}).get("voiceover", "none"),
-            "hook": f"看清{product}在这一步的不同",
-            "cta": "了解它如何做到",
-            "shots": shots,
-            "deliverables": [f"{target_duration}s 主片", "剪辑版", "首帧封面图"],
-            "note": "通用模板（草案）：未配置 / 未返回视频分镜，已移除所有未经页面确认的数字承诺；在对话框继续微调。",
-        }
-        if not reply:
+        # V4.186：仅当完全没有上一版方案时才生成通用模板；有上一版时保留它，
+        # 避免用户精心微调过的方案被一次模型失败重置成通用四镜。
+        if not plan.get("shots"):
+            plan = {
+                "mode": "text_to_video",
+                "duration_sec": target_duration,
+                "aspect": "9:16",
+                "voiceover": (req.options or {}).get("voiceover", "none"),
+                "hook": f"看清{product}在这一步的不同",
+                "cta": "了解它如何做到",
+                "shots": shots,
+                "deliverables": [f"{target_duration}s 主片", "剪辑版", "首帧封面图"],
+                "note": "通用模板（草案）：未配置 / 未返回视频分镜，已移除所有未经页面确认的数字承诺；在对话框继续微调。",
+            }
+        if degraded:
+            # V4.186：如实告知——本次微调未被导演处理，展示的是上一版 / 通用草案。
+            # 原因码映射到用户可读文案，不再用「告诉我你想强调的卖点」这种假装正常的回复。
+            reason_text = {
+                "upstream": "上游模型服务调用失败",
+                "invalid_response": "模型返回内容无法解析",
+                "network": "网络连接失败",
+                "timeout": "模型响应超时",
+            }.get(degraded_reason, degraded_reason or "模型未就绪")
+            plan_note = ("保留上一版方案" if current_plan and current_plan.get("shots")
+                         else f"通用 {target_duration} 秒草案")
+            reply = (f"⚠️ 导演未能处理本次微调：{reason_text}（{degraded_reason}）。"
+                     f"当前展示的是{plan_note}，你刚才输入的要求尚未体现在分镜里。"
+                     f"请到「大模型配置」检查 analysis 用途的模型连通性后重试，或稍后再发一次。")
+        elif not reply:
             reply = f"已基于产品分析生成一份默认 {target_duration} 秒四镜分镜；告诉我你想强调的卖点或平台打法，我帮你微调。"
 
     # V4.101：把用户确认的框架 / brief 回填进 plan，供结果展示与出片提示词消费
@@ -1360,6 +1400,14 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
         vforced = "9:16"
     plan_output_aspect = vforced or plan.get("aspect") or (req.options or {}).get("aspect") or "9:16"
 
+    # V4.186：降级状态写进 plan 与顶层返回，前端据此醒目提示「微调未被处理」。
+    # 降级方案不得标记为可出片——用户需先修好模型或重发微调。
+    plan["planning_degraded"] = bool(degraded)
+    plan["planning_degraded_reason"] = degraded_reason if degraded else ""
+    if degraded:
+        plan["generation_blocked"] = True
+        reply = (reply[:240] + " 降级草案不可直接出片，请修复配置后重试。")[:240]
+
     # V4.78：分镜文案（文本模型）与出片（视频模型）分开回传。
     # 此前两者共用 model_info —— 分镜规划用的是 analysis 文本模型（如 deepseek），
     # 视频面板据此把「视频模型」显示成了 deepseek，与实际出片模型根本不是一回事。
@@ -1373,6 +1421,8 @@ async def api_cw_video_plan(req: CWVideoPlanRequest, db: Session = Depends(get_d
         reply=reply, plan=plan, output_aspect=plan_output_aspect,
         model_info=_mini_model_info(info), video_model_info=video_info,
         video_model_ready=bool(vcfg), source=info.get("source", "local"),
+        planning_degraded=bool(degraded),
+        planning_degraded_reason=degraded_reason if degraded else "",
         claim_status=claim_audit["status"],
         text_guard_status=text_guard["status"],
         generation_blocked=bool(plan.get("generation_blocked")),

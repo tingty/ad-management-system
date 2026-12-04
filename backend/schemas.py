@@ -793,6 +793,10 @@ class CWVideoPlanResult(BaseModel):
     video_model_ready: bool = False             # 出片模型是否就绪（未就绪将回退分镜）
     output_aspect: str = ""        # 实际输出比例（如 9:16）；视频模型固定比例时显式标注
     source: str = "local"          # llm / mock / local
+    # V4.186：导演模型未正常处理本次微调（上游失败 / 回退 / 返回不可解析），
+    # 此时 plan 是兜底草案、reply 不得伪装成「导演已按你的要求调整」。
+    planning_degraded: bool = False
+    planning_degraded_reason: str = ""
     # V4.82：分镜已过证据 / 限定审计；generation_blocked 时提交端会拒绝入队
     claim_status: str = "ok"
     # V4.90：视频文字 / 文案预检状态；needs_revision 时提交端会拒绝入队
