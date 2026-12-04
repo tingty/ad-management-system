@@ -16,17 +16,27 @@ from __future__ import annotations
 
 from typing import Optional
 
-REPORT_VERSION = "video-quality-report/1.0"
+REPORT_VERSION = "video-quality-report/1.1"
 DIMS = ("product_presence", "value_visibility", "visual_conflict", "ocr")
 
 
 async def quality_report(video_path: str, duration_sec: float = 0,
                          model_cfg: Optional[dict] = None,
-                         count: int = 3) -> dict:
-    """对成片抽 3 帧做四维质检，返回可归档的结构化报告。"""
+                         count: int = 3,
+                         visual_contract: Optional[dict] = None) -> dict:
+    """对成片抽 3 帧做四维质检，并附上视觉安全人工复核清单。"""
     import video_vision_audit as vva
 
-    base = {"version": REPORT_VERSION, "frames_checked": 0, "checks": {}, "note": ""}
+    expectations = list((visual_contract or {}).get("qa_expectations") or [])
+    visual_safety = {
+        "status": "needs_review" if expectations else "not_applicable",
+        "contract_id": str((visual_contract or {}).get("contract_id") or ""),
+        "expectations": expectations,
+        "needs_review": bool(expectations),
+    }
+    base = {"version": REPORT_VERSION, "frames_checked": 0, "checks": {},
+            "note": "", "visual_safety": visual_safety,
+            "needs_review": bool(expectations)}
     if not video_path:
         return {**base, "status": "unavailable", "reason": "成片路径为空"}
     try:

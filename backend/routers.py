@@ -48,6 +48,8 @@ from media_spec_library import (library_payload as spec_library_payload,
                                 validate_video_delivery as spec_validate_delivery)
 # V4.88：文档提示词契约——视频出片提示词与图片纯图模式共用同一套无字视觉约束
 from prompt_contract import build_prompt_contract, render_video_contract_block
+# V4.188：图片/视频视觉安全契约（人物结构 / 重复人物 / 现实合理性）
+from visual_contract import compile_visual_contract, render_visual_contract_block
 from media_ad import generate_media_copy, generate_media_images
 from industry_profiles import resolve_profile
 from analysis_contract import as_text, as_text_list, normalize_analysis
@@ -1912,6 +1914,12 @@ def _cw_video_request_build(req: CWVideoGenerateRequest, db: Session) -> dict:
     asset_gate = video_asset_gate(plan, req.reference_image)
     if options.get("prompt_hint"): prompt_parts.append("补充要求：" + str(options["prompt_hint"]))
     prompt_parts.append(render_video_contract_block(prompt_contract))
+    # V4.188：视觉安全块在通用契约后追加；品牌/文字块作为更窄规则随后追加。
+    visual_contract = compile_visual_contract(
+        "video",
+        model_family="%s:%s" % (getattr(cfg, "provider", "") or "", getattr(cfg, "model", "") or ""),
+        source_text="\n".join(str(x) for x in prompt_parts))
+    prompt_parts.append(render_visual_contract_block(visual_contract))
     # V4.93：黄金词典块——明确禁止模型绘制品牌名 / 英文单词，从源头杜绝错拼。
     prompt_parts.append(render_lexicon_block(lexicon))
     prompt_parts.append(render_video_text_guard_block(text_guard))
@@ -1933,6 +1941,8 @@ def _cw_video_request_build(req: CWVideoGenerateRequest, db: Session) -> dict:
         # V4.88：提示词契约快照随任务落库，便于追溯每次出片实际使用的无字约束。
         "prompt_contract_id": prompt_contract["prompt_id"],
         "prompt_contract": prompt_contract,
+        # V4.188：视觉安全契约随任务落库；needs_review 进入质量报告供人工复核。
+        "visual_contract": visual_contract,
         # V4.90：文字审查快照随任务落库，批准清单 / 修正记录 / 未通过原因均可追溯。
         "text_guard": text_guard,
         "text_policy": text_guard.get("text_policy") or "none",

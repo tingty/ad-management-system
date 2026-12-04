@@ -26,6 +26,8 @@ from brand_lexicon import build_lexicon, render_lexicon_block, build_text_overla
 from video_text_guard import repair_video_text, render_video_text_guard_block
 from video_claims import video_evidence_context, audit_video_plan
 from prompt_contract import build_prompt_contract, render_video_contract_block
+# V4.188：视觉安全契约（人物结构 / 重复人物 / 现实合理性）
+from visual_contract import compile_visual_contract, render_visual_contract_block
 from media_spec_library import video_target as spec_video_target
 
 import imitate_creation_script as ics
@@ -309,6 +311,11 @@ def build_render_snapshot(db: Session, job) -> dict:
         parts.append("分镜：" + "；".join(seg))
     parts.append(video_evidence_context(evidence_analysis))
     parts.append(render_video_contract_block(prompt_contract))
+    # V4.188：视觉安全块按脚本风险编译；构图规避优先，品牌/文字块随后追加。
+    visual_contract = compile_visual_contract(
+        "video", model_family=str(meta_json.get("model_family") or "auto"),
+        source_text="\n".join(str(x) for x in parts))
+    parts.append(render_visual_contract_block(visual_contract))
     parts.append(render_lexicon_block(lexicon))
     parts.append(render_video_text_guard_block(text_guard))
     prompt = "\n".join(parts)
@@ -329,6 +336,8 @@ def build_render_snapshot(db: Session, job) -> dict:
         "spec_ref": spec_ref,
         "prompt_contract_id": prompt_contract["prompt_id"],
         "prompt_contract": prompt_contract,
+        # V4.188：视觉安全契约快照；needs_review 进入质量报告供人工复核。
+        "visual_contract": visual_contract,
         "text_guard": text_guard,
         "text_policy": str(text_guard.get("text_policy") or "none"),
         "brand_lexicon": lexicon,

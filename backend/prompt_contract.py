@@ -370,7 +370,7 @@ def render_image_contract_block(contract: dict) -> str:
             _compiled_line(contract),
             GLOBAL_VISUAL_CONTRACT,
             IMAGE_MASTER_PURE,
-            "负向约束：" + NEGATIVE_PROMPT,
+            "视觉安全约束由 VISUAL-SAFETY-1 块统一编译（见后续提示词）。",
             "覆盖规则：若上文出现留白、文案区、按钮或 Logo 要求，以本契约为准并删除该要求；冲突无法消解时返回 needs_review。",
         ])
     return "\n".join([
@@ -413,5 +413,5 @@ def render_video_contract_block(contract: dict) -> str:
         field_rule,
         "音频纪律：画外音只能复述已核实事实并保留限定；无 VO 时静音也应能理解主动作；不模仿未授权声音。",
         "规格注入：" + spec_line,
-        "负向约束：" + NEGATIVE_PROMPT,
+        "视觉安全约束由 VISUAL-SAFETY-1 块统一编译（见后续提示词）。",
     ])

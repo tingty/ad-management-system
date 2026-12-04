@@ -925,10 +925,14 @@ async def _quality_report_of(db: Session, snap: dict, saved: dict) -> dict:
             float(saved.get("duration_sec") or 0),
             _vision_model_cfg(db),
             count=3,
+            visual_contract=(snap.get("meta") or {}).get("visual_contract") or {},
         )
     except Exception as e:
-        return {"status": "unavailable", "version": "video-quality-report/1.0",
-                "reason": f"质量报告异常：{type(e).__name__}", "checks": {}}
+        return {"status": "unavailable", "version": "video-quality-report/1.1",
+                "reason": f"质量报告异常：{type(e).__name__}", "checks": {},
+                "visual_safety": {"status": "not_applicable", "expectations": [],
+                                  "needs_review": False},
+                "needs_review": False}
 
 
 def _vision_model_cfg(db: Session) -> Optional[dict]:

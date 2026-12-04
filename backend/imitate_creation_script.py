@@ -311,7 +311,7 @@ def _base_shots(analysis: dict, fidelity: str) -> list[dict]:
             "duration": shot.get("duration") or "",
             "visual_prompt": " ".join(str(shot.get(k) or "") for k in
                                       ("shot_size", "subject_action", "shooting", "props")).strip(),
-            "negative_prompt": "画面零文字、零 logo、零水印、零价格标签",
+            "negative_prompt": "画面零文字、零 logo、零水印、零价格标签；额外手指、粘连手指、多余肢体、脸部漂移、重复人物、不可能动作",
             "shot_size": shot.get("shot_size") or "",
             "camera": shot.get("camera") or "",
             "movement_path": shot.get("movement_path") or "",
@@ -422,7 +422,7 @@ def normalize_creation(data: dict, *, analysis: dict, job, spec: dict,
         for i, s in enumerate(shots, start=1):
             norm.append(_merge_dict({
                 "index": i, "tc_start": "", "tc_end": "", "duration": "",
-                "visual_prompt": "", "negative_prompt": "画面零文字、零 logo、零水印、零价格标签",
+                "visual_prompt": "", "negative_prompt": "画面零文字、零 logo、零水印、零价格标签；额外手指、粘连手指、多余肢体、脸部漂移、重复人物、不可能动作",
                 "shot_size": "", "camera": "", "movement_path": "", "transition": "",
                 "first_frame_ref": "", "keep": True,
                 "structure_role": shot_structure_role(fidelity, index=i, total=len(shots)),
@@ -561,7 +561,7 @@ C5 {toggles:{brand,copy,sales,promotion},items:[{type,original,rewritten,retain,
 C6 {subtitles:[{text,duration_sec,style}],voiceover_text,voiceover_note,subtitle_style}
 C7 {removed_claims,absolute_terms,evidence_refs,promise_number_action}
 C8 {estimated_cost,model_usage,shot_count,spec_id}
-硬要求：1) C1/C8 的规格与成本字段由系统代码冻结，模型只需回显；2) C3 逐镜必须具体可执行，visual_prompt 不写任何文字/logo/水印/价格；3) C5 保留项必须改写，不得与 original 相同，不新增未核实事实；4) A9 标记的承诺数字、绝对化用语、未核实声明一律不写进 C5/C6；5) C2.fidelity 必须等于用户选项；6) C6 口播只给改写文案，不做 TTS；7) 删镜用 keep=false，排序用 index；8) 原片只提供创作机制，产品功能/外观/价格/承诺只取自目标产品简报，原片品牌促销与效果承诺不得迁移；9) C2.migration_plan 必须写清保留、改变、如何证明目标产品价值、期待什么行动；10) A10 的「为什么有效」是创意假设，不是转化结论；11) V4.184 每镜必须标注 narrative_role（hook/scene/proof/lifestyle/cta），镜头数不足时至少覆盖 hook 与 cta，且不得改写 structure_role。"""
+硬要求：1) C1/C8 的规格与成本字段由系统代码冻结，模型只需回显；2) C3 逐镜必须具体可执行，visual_prompt 不写任何文字/logo/水印/价格；3) C5 保留项必须改写，不得与 original 相同，不新增未核实事实；4) A9 标记的承诺数字、绝对化用语、未核实声明一律不写进 C5/C6；5) C2.fidelity 必须等于用户选项；6) C6 口播只给改写文案，不做 TTS；7) 删镜用 keep=false，排序用 index；8) 原片只提供创作机制，产品功能/外观/价格/承诺只取自目标产品简报，原片品牌促销与效果承诺不得迁移；9) C2.migration_plan 必须写清保留、改变、如何证明目标产品价值、期待什么行动；10) A10 的「为什么有效」是创意假设，不是转化结论；11) V4.184 每镜必须标注 narrative_role（hook/scene/proof/lifestyle/cta），镜头数不足时至少覆盖 hook 与 cta，且不得改写 structure_role；12) V4.188 视觉安全：人物保持自然比例与稳定五官，手部不稳定时用中景/持物/遮挡/出画规避，特写不与快速动作或手部交互同框；同一画面只保留明确数量与身份的角色，背景不出现同脸同服装的重复人物；动作、接触与光影符合生活常理。"""
 
 _CREATION_USER_TMPL = """请基于以下证据生成完整创作脚本 C1–C8 的 JSON。
 

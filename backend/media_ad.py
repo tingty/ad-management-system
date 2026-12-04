@@ -50,6 +50,8 @@ from media_spec_library import (image_targets as spec_image_targets,
                                 image_target_for_size as spec_image_target_for_size,
                                 image_target_for_spec_id as spec_image_target_for_spec_id)
 from prompt_contract import build_prompt_contract, render_image_contract_block
+# V4.188：图片/视频视觉安全契约，按模型能力编译正向约束与精简负向项
+from visual_contract import compile_visual_contract, render_visual_contract_block
 from image_prompt_rule import render_image_prompt_rule
 from image_content_guard import inspect_image_content
 import app_settings  # V4.104 / 方案E：系统级质检开关（默认开、可关）
@@ -1051,11 +1053,16 @@ async def generate_media_images(db, analysis: dict, platform: str, lang: str,
                 media_type="image", analysis=analysis, brief=brief,
                 profile_key=profile.get("key") or "", placement=slot,
                 overlay_mode=overlay_mode)
+            # V4.188：视觉安全契约按供应商能力编译；构图规避优先，风险项只留 3–6 条。
+            visual_contract = compile_visual_contract(
+                "image", model_family=cap_key,
+                source_text=json.dumps(brief or {}, ensure_ascii=False))
             bg_prompt = (_media_image_prompt(analysis, platform, config, brief, db,
                                              overlay_mode=overlay_mode, placement=slot,
                                              contract=contract)
                          + "\nComposition goal: " + composition_goal(
-                             w, h, layout, overlay_mode=overlay_mode))
+                             w, h, layout, overlay_mode=overlay_mode)
+                         + "\n" + render_visual_contract_block(visual_contract))
             phash = prompt_hash(bg_prompt)
 
             meta = {
@@ -1075,6 +1082,8 @@ async def generate_media_images(db, analysis: dict, platform: str, lang: str,
                 # V4.88：提示词契约随资产落库；标准库未登记时明确标注，不伪造核验级别。
                 "prompt_contract_id": contract["prompt_id"],
                 "prompt_contract": contract,
+                # V4.188：视觉安全契约快照；needs_review 只提示人工复核，不自动放行。
+                "visual_contract": visual_contract,
                 # V4.96：统一提示词规则快照（所选路线 + 补充指令），rule_hash 可比对规则变更
                 "prompt_rule": {
                     "rule_hash": ((config.get("prompt_rule") or {}).get("rule_hash") or ""),
