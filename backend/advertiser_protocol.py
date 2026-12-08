@@ -31,7 +31,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import advertiser_api
@@ -49,11 +49,28 @@ def _dig(obj: Any, path: str) -> Any:
     return cur
 
 
-def _date_value(text: str, value_format: str) -> Any:
-    """按协议把系统统一的 UTC 窗口字符串转成上游要求的日期值。"""
+def _date_value(text: str, value_format: str, exclusive: bool = False) -> Any:
+    """按协议把系统统一的 UTC 窗口字符串转成上游要求的日期值。
+
+    V4.190 / Impact：date_only 按北京日历日取 YYYY-MM-DD。系统 before 是
+    exclusive 边界（北京次日零点 UTC），对 inclusive 的 END_DATE 需减一天；
+    since 直接取北京当日日期。
+    """
     value = str(text or "").strip()
     if not value:
         return value
+    if value_format == "date_only":
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            # 系统窗口按北京整天边界生成，先转北京日历日。
+            beijing = moment.astimezone(timezone(timedelta(hours=8)))
+            if exclusive:
+                beijing = beijing - timedelta(days=1)
+            return beijing.strftime("%Y-%m-%d")
+        except ValueError:
+            return value[:10]
     if value_format == "rakuten_datetime":
         # Events API 官方文档示例：YYYY-MM-DD HH:mm:ss（UTC）。
         try:
@@ -120,15 +137,38 @@ def build_request(*, template_code: str, endpoint: str, token: str, cid: str,
     json_body: Optional[dict] = None
     params: dict = dict(proto.get("extra_params") or {})
 
-    # 认证方式下沉到协议：bearer 走 Header，query_param 走 URL 参数
-    if proto.get("auth", "bearer") == "query_param":
+    # 认证方式下沉到协议：bearer 走 Header，query_param 走 URL 参数，
+    # V4.190 / basic 走 HTTP Basic（Account SID 作用户名、Auth Token 作密码）。
+    auth_mode = str(proto.get("auth", "bearer"))
+    basic_sid = ""
+    if auth_mode == "query_param":
         params[str(proto.get("token_param") or "accessToken")] = token
+    elif auth_mode == "basic":
+        raw = (token or "").strip()
+        if raw.startswith("basic:"):
+            pieces = raw[len("basic:"):].split("|", 1)
+            if len(pieces) == 2:
+                basic_sid, basic_secret = pieces[0].strip(), pieces[1].strip()
+                credential = f"{basic_sid}:{basic_secret}".encode("utf-8")
+                headers["Authorization"] = "Basic " + base64.b64encode(credential).decode("ascii")
+            else:
+                headers["Authorization"] = f"Bearer {token}"
+        else:
+            # 兼容老数据：组合凭据未带前缀时，按「用户名:密码」直接编码。
+            headers["Authorization"] = "Basic " + base64.b64encode(
+                token.encode("utf-8")).decode("ascii")
     else:
         headers["Authorization"] = f"Bearer {token}"
 
-    # path 型 cid：把 {cid} 占位符替换进 URL 路径（如 Awin /publishers/{cid}/transactions/）
-    if proto.get("cid_in") == "path" and proto.get("path_template"):
-        suffix = str(proto["path_template"]).replace("{cid}", str(cid))
+    # path 型参数：把占位符替换进 URL 路径。
+    # V4.190 / Impact：{sid} 取 HTTP Basic 用户名，{report_id} 等取 path_values 固定声明；
+    # 既有 Awin 仍只用 {cid}，行为零变化。
+    if proto.get("path_template"):
+        suffix = str(proto["path_template"])
+        suffix = suffix.replace("{cid}", str(cid))
+        suffix = suffix.replace("{sid}", basic_sid)
+        for key, value in dict(proto.get("path_values") or {}).items():
+            suffix = suffix.replace("{" + key + "}", str(value))
         url = url.rstrip("/") + "/" + suffix.lstrip("/")
 
     if style == "graphql":
@@ -138,9 +178,13 @@ def build_request(*, template_code: str, endpoint: str, token: str, cid: str,
         names = dict(proto.get("date_params") or {"since": "startDate", "before": "endDate"})
         value_format = str(proto.get("date_value_format") or "")
         if names.get("since"):
-            params[str(names["since"])] = _date_value(since_event_date, value_format)
+            params[str(names["since"])] = _date_value(
+                since_event_date, value_format, exclusive=False)
         if names.get("before"):
-            params[str(names["before"])] = _date_value(before_event_date, value_format)
+            # date_only 的上游 END_DATE 是包含当日的自然日，而系统 before 是
+            # exclusive 边界（北京次日零点），需减一天避免多拉一天。
+            params[str(names["before"])] = _date_value(
+                before_event_date, value_format, exclusive=(value_format == "date_only"))
         # V4.144：cid_in=none 表示模板按文档无 CID 概念，即使历史连接残留 cid
         # 也绝不注入任何发布者 ID 参数；path 型已在上方单独处理。
         if cid and proto.get("cid_in") in ("query", "body"):

@@ -301,6 +301,59 @@ PRESET_TEMPLATES: list[dict] = [
             },
         },
     },
+    {
+        # V4.190：impact.com（Partner / Mediapartner 视角）。官方资料：
+        #   - https://help.impact.com/other/reference-documentation/check-a-reports-api-availability
+        #   - https://integrations.impact.com/partner-api-reference/reference/reports/reports
+        # 关键口径：Impact 不是"固定流水接口"，而是报表式 API——
+        #   1) GET /Mediapartners/{SID}/Reports 列出报表（ApiAccessible=true 才能跑）；
+        #   2) GET /Reports/{Id}/MetaData 返回该报表的字段契约（列名动态）；
+        #   3) GET /Reports/{Id}?START_DATE=&END_DATE= 同步返回 Records 数组（≤20000 行）。
+        # 本模板取 Action Listing（mp_action_listing_fast）作为逐笔佣金流水，
+        # 与 CJ PublisherCommission / Awin transactions 的"流量主佣金"口径一致。
+        # 认证：HTTP Basic，Account SID 作用户名、Auth Token 作密码；SID 同时在 URL path。
+        # 范围：用户确认先做同步按天分片，不接异步 ReportExport/Jobs 链路。
+        "code": "impact",
+        "name": "Impact",
+        "vendor": "impact.com",
+        "description": "读取 impact.com Partner Report API 的 Action Listing 逐笔转化佣金（含广告主、活动、销售金额、佣金与状态）。",
+        "record_object": "Action",
+        "record_object_desc": "impact.com action: one credited conversion with sale and commission amounts.",
+        "method": "GET",
+        "auth_type": "basic",
+        "default_endpoint": "https://api.impact.com",
+        "required_fields": [
+            {"key": "sid", "label": "Account SID", "type": "text", "required": True},
+            {"key": "auth_token", "label": "Auth Token", "type": "password", "required": True},
+        ],
+        # 前端把 SID / Auth Token 拼成 basic:sid|auth_token 存入 token 列；
+        # 报表 ID 取协议 path_values 固定默认 mp_action_listing_fast（仅 Action Listing）。
+        "credential_compose": {
+            "target": "token",
+            "prefix": "basic:",
+            "delimiter": "|",
+            "parts": ["sid", "auth_token"],
+        },
+        "query_name": "action_listing",
+        "pagination": "同步报表无游标，按 START_DATE/END_DATE 窗口分片；单次≤20000 行，超出需 ReportExport。",
+        "limits": "HTTP Basic 认证；START_DATE/END_DATE 为 YYYY-MM-DD；同步报表固定 20000 行上限；503 带 Retry-After；超限用 ReportExport 异步导出。",
+        "max_window_days": 31,
+        "framework_version": "advertiser-api/1.0",
+        "status": "active",
+        "protocol": {
+            "style": "rest", "http_method": "GET", "auth": "basic", "cid_in": "none",
+            # {sid} 由 HTTP Basic 用户名注入，{report_id} 取 path_values 固定默认。
+            "path_template": "Mediapartners/{sid}/Reports/{report_id}",
+            "path_values": {"report_id": "mp_action_listing_fast"},
+            "records_path": "Records",
+            "count_path": "",
+            "cursor_path": "",
+            "complete_path": "",
+            "date_params": {"since": "START_DATE", "before": "END_DATE"},
+            "date_value_format": "date_only",
+            "external_id_path": "Action ID",
+        },
+    },
 ]
 
 
@@ -487,6 +540,12 @@ async def resolve_credential(template_code: str, token: str, *,
         if prefix and raw.startswith(prefix):
             active = item
             break
+    # V4.190 / Impact：HTTP Basic 组合凭据 basic:sid|auth_token 无需换取 access token，
+    # 但要拆出两个片段分别脱敏——SID 会出现在 URL path，整串脱敏匹配不到它。
+    if not active and proto.get("auth") == "basic" and raw.startswith("basic:"):
+        pieces = raw[len("basic:"):].split("|", 1)
+        secrets = [p for p in (pieces + [raw]) if p]
+        return raw, secrets, "HTTP Basic：Account SID 作用户名，Auth Token 作密码", {}
     if not active:
         return raw, ([raw] if raw else []), "", {}
 

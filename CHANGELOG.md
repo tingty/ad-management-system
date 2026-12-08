@@ -2,6 +2,23 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.190 新增 Impact（impact.com）广告主数据模板
+**发布日期**：2026-12-08 17:14
+**变更类型**：新增
+**涉及模块**：广告主 API 模板、协议适配层、凭据采集、字段映射迁移、前端连接表单、后端接口、系统设置、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：用户提供 impact.com 官方《Check a Report's API Availability》文档，要求按既有 API 模板规范分析应调用的接口与建连信息，并纳入系统。核对官方资料后确认：Impact 与已接四家不同，是报表式 API，采用 HTTP Basic 认证（Account SID 作用户名、Auth Token 作密码），报表 ID 动态、字段由 MetaData 返回，且区分 Brand/Partner 视角。按用户确认方案落地：Partner（Mediapartner）视角、仅 Action Listing 逐笔佣金报表、先做同步按天分片、凭据后补。
+**更新要点**
+- 【新增】协议适配层新增 `auth=basic`：HTTP Basic（SID:Auth Token）生成 Authorization 头；`path_template` 支持 `{sid}`/`{report_id}` 多段变量与固定 `path_values`，SID 从 Basic 凭据注入 URL path；新增 `date_only` 日期格式，按北京日历日取 YYYY-MM-DD，对 inclusive 的 END_DATE 减一天对齐系统 exclusive 边界。既有 bearer/query_param/graphql 渠道行为零变化。
+- 【新增】Impact 模板（code 逐字用名称 `impact`）：默认端点 `https://api.impact.com`，路径 `Mediapartners/{SID}/Reports/mp_action_listing_fast`，日期参数 START_DATE/END_DATE，记录路径 `Records`，幂等键 `Action ID`；建连只采集 Account SID 与 Auth Token 两项（前端按 `credential_compose` 拼成 `basic:sid|auth_token`），SID 与 Token 分别进入脱敏列表，避免 SID 在 URL 中泄露。
+- 【新增】Impact 字段映射 seed 与幂等迁移：Action Listing 常用列名映射到统一 20 列（广告主、活动、订单、事件日期、状态、销售/佣金金额、取消单派生），其余进扩展层；官方列名由 MetaData 动态返回，seed 按官方常用列名建模，凭据到位后按真实 MetaData 校准，未登记列在落库时告警不静默丢弃。
+- 【新增】`test_advertiser_impact_v4190` 专项 13 项：模板声明、凭据字段、其他模板零影响、Basic Auth 头与 URL、北京日期边界、响应解析与幂等键、凭据脱敏、端到端测试连接、字段映射与种子落库、前端采集守约。
+**本次优化与更改的功能 / 模块**
+- 【新增】广告主数据模块现可新建 impact.com 连接并测试、定时拉取、落库与报表展示，视角与现有流量主佣金口径一致。
+**影响范围**
+- 仅新增 Impact 模板与协议能力，不改动 CJ/Awin/PartnerStack/Rakuten 的既有行为，不改 UI 布局与流程，不触发付费动作。Impact 报表单次同步上限 20000 行，超出需后续接入异步 ReportExport；数据字段待真实凭据到位后按 MetaData 校准。
+**验证**
+- 专项 13/13 通过；广告主相关回归 18 组全过；全量 1259 项执行，失败均为已知环境基线（ffmpeg 缺失、merge_v4119、login_logs/task_panel 污染），与本次改动无关；前端 build、发版校验通过。
+
 ## V4.189 广告主数据稳定性：模板窗口 / 失败重试 / 每日自查
 **发布日期**：2026-12-08 16:51
 **变更类型**：新增 / 修复

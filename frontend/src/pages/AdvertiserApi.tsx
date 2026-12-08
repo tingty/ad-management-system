@@ -114,11 +114,11 @@ export default function AdvertiserApi() {
   const [msg, setMsg] = useState<Msg | null>(null)
 
   const [showCreate, setShowCreate] = useState(false)
-  const [form, setForm] = useState({ name: '', template_code: 'cj_publisher_commissions', token: '', cid: '', endpoint: '', client_id: '', client_secret: '', sid: '' })
+  const [form, setForm] = useState({ name: '', template_code: 'cj_publisher_commissions', token: '', cid: '', endpoint: '', client_id: '', client_secret: '', sid: '', auth_token: '' })
   const [saving, setSaving] = useState(false)
   // V4.133：编辑弹窗（复用新建弹窗组件样式），token 留空表示不修改
   const [editingId, setEditingId] = useState<number | null>(null)
-  const [editForm, setEditForm] = useState({ name: '', cid: '', endpoint: '', token: '', client_id: '', client_secret: '', sid: '' })
+  const [editForm, setEditForm] = useState({ name: '', cid: '', endpoint: '', token: '', client_id: '', client_secret: '', sid: '', auth_token: '' })
   const [savingEdit, setSavingEdit] = useState(false)
 
   const [settingsId, setSettingsId] = useState<number | null>(null)
@@ -195,7 +195,7 @@ export default function AdvertiserApi() {
         cid: form.cid.trim(), endpoint: form.endpoint.trim(),
       })
       setShowCreate(false)
-      setForm({ name: '', template_code: 'cj_publisher_commissions', token: '', cid: '', endpoint: '', client_id: '', client_secret: '', sid: '' })
+      setForm({ name: '', template_code: 'cj_publisher_commissions', token: '', cid: '', endpoint: '', client_id: '', client_secret: '', sid: '', auth_token: '' })
       setMsg(r.last_test_ok
         ? { kind: 'ok', text: `「${r.name}」已保存，接口测试成功` }
         : { kind: 'err', text: `「${r.name}」已保存，但接口测试失败：${r.last_test_error || '请检查填写信息'}` })
@@ -208,7 +208,7 @@ export default function AdvertiserApi() {
   function openEdit(c: ApiConnection) {
     setMsg(null); setHover(null)
     setEditingId(c.id)
-    setEditForm({ name: c.name, cid: c.cid, endpoint: c.endpoint, token: '', client_id: '', client_secret: '', sid: '' })
+    setEditForm({ name: c.name, cid: c.cid, endpoint: c.endpoint, token: '', client_id: '', client_secret: '', sid: '', auth_token: '' })
   }
 
   async function saveEdit() {

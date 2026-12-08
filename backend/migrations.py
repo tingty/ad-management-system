@@ -313,6 +313,40 @@ RAKUTEN_FIELD_MAP_SEED = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# V4.190：impact.com Partner Report API / Action Listing（mp_action_listing_fast）
+# 字段映射 seed。Impact 是报表式 API：列名由 /Reports/{Id}/MetaData 的 Attributes
+# 动态返回，且带空格与大小写（如 "Action ID"）。官方帮助页给出的样例列名以
+# Action Listing 为准；本 seed 按官方常用列名建模，用户凭据后补到位后需用真实
+# MetaData 校准（列名差异会在 ingest 的「未登记即告警」里暴露，不静默丢列）。
+# ---------------------------------------------------------------------------
+IMPACT_TEMPLATE_ID = "impact"
+IMPACT_FIELD_MAP_SEED = [
+    # ---- 幂等键与统一报表核心列 ----
+    ("Action ID",              "source_record.external_id",   "direct", "Action 唯一 ID / 幂等键"),
+    ("Action ID",              "fact.commission_id",          "direct", "Action ID 作为佣金流水 ID"),
+    ("Advertiser Name",        "fact.advertiser_name",        "direct", "广告主名称（Program）"),
+    ("Campaign Name",          "fact.campaign_name",          "direct", "活动名称"),
+    ("Order ID",               "fact.order_id",               "direct", "广告主订单号 / 合并键"),
+    ("Action Date",            "fact.event_date",             "utc_date", "转化时间 → 事件日期"),
+    ("Action Status",          "fact.action_status",          "enum_map", "转化状态（locked/pending 等）"),
+    ("Action Type",            "fact.event_name",             "direct", "转化类型（Sale/Lead 等）"),
+    ("Sale Amount",            "fact.sale_amount_usd",        "decimal", "销售金额（币种见 Currency）"),
+    ("Commission Amount",      "fact.commission_amount_usd",  "decimal", "发布者佣金金额"),
+    ("__derived__is_void",     "fact.is_void",                "derived", "按订单净额归零判定取消单"),
+    # ---- 扩展层：报表下钻可查，不挤占统一列 ----
+    ("Currency",               "ext.currency",                "direct", "销售与佣金币种"),
+    ("Program ID",             "ext.program_id",              "direct", "合作项目（广告主）ID"),
+    ("Action Tracker Name",    "ext.action_tracker_name",     "direct", "转化追踪器名称"),
+    ("Sub ID",                 "ext.sub_id",                  "direct", "发布者点击回溯参数"),
+    ("Country",                "ext.country",                 "direct", "转化国家"),
+    ("Click Date",             "ext.click_date",              "direct", "点击时间（待 MetaData 校准格式）"),
+    ("Commission Amount USD",  "ext.commission_amount_usd",   "decimal", "USD 佣金（若报表同时返回原币）"),
+    ("Sale Amount USD",        "ext.sale_amount_usd",         "decimal", "USD 销售额（若报表同时返回原币）"),
+    ("Date Locked",            "ext.date_locked",             "direct", "佣金锁定日期"),
+]
+
+
 def _seed_field_map(conn, template_id: str, seed: list) -> int:
     """幂等写入某模板的字段映射 seed（已存在不覆盖）。"""
     added = 0
@@ -455,6 +489,12 @@ def _migrate_v4150_1(conn) -> str:
             {"m": json.dumps(labels, ensure_ascii=False), "i": row[0]},
         )
     return f"Rakuten Advertising 字段映射登记新增 {added} 行；交易类型枚举已补充"
+
+
+def _migrate_v4190_1(conn) -> str:
+    """V4.190：impact.com 模板字段映射登记（Action Listing 报表）。"""
+    added = _seed_field_map(conn, IMPACT_TEMPLATE_ID, IMPACT_FIELD_MAP_SEED)
+    return f"impact.com 字段映射登记新增 {added} 行（Action Listing）"
 
 
 def _migrate_v4156_1(conn) -> str:
@@ -686,6 +726,7 @@ MIGRATIONS = [
     ("V4.156.1", "advertiser_report_trace_columns", _migrate_v4156_1),
     ("V4.162.1", "advertiser_precise_event_time", _migrate_v4162_1),
     ("V4.175.1", "provider_submitted_at", _migrate_v4175_1),
+    ("V4.190.1", "advertiser_impact_field_map", _migrate_v4190_1),
 ]
 
 
