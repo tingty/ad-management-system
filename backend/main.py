@@ -287,6 +287,13 @@ async def start_advertiser_fetch_scheduler():
     advertiser_scheduler.start_scheduler()
 
 
+@app.on_event("startup")
+async def start_advertiser_selfcheck():
+    """V4.189：启动广告主每日自查协程（接口 / 落库 / 报表三项闭环）。"""
+    import advertiser_selfcheck
+    advertiser_selfcheck.start_selfcheck()
+
+
 @app.on_event("shutdown")
 async def stop_model_health_scheduler():
     from model_health import stop_daily_scheduler
@@ -297,6 +304,12 @@ async def stop_model_health_scheduler():
 async def stop_advertiser_fetch_scheduler():
     import advertiser_scheduler
     advertiser_scheduler.stop_scheduler()
+
+
+@app.on_event("shutdown")
+async def stop_advertiser_selfcheck():
+    import advertiser_selfcheck
+    advertiser_selfcheck.stop_selfcheck()
 
 
 @app.on_event("shutdown")

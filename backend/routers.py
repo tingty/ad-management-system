@@ -4479,7 +4479,9 @@ async def api_advertiser_templates(_: User = Depends(require_roles(*ROLES))):
         ],
         # V4.153：下发给前端的凭据采集规则；未声明的模板保持原字段表单不变。
         "credential_compose": t.get("credential_compose"),
-        "limits": t.get("limits", ""), "framework_version": t.get("framework_version", ""),
+        "limits": t.get("limits", ""),
+        "max_window_days": t.get("max_window_days"),
+        "framework_version": t.get("framework_version", ""),
         "status": t.get("status", "active"),
         # V4.129：明确声明请求对象是 PublisherCommission 明细，不是统计包装
         "record_object": t.get("record_object", ""),
@@ -4702,6 +4704,22 @@ async def api_advertiser_scheduler_run(db: Session = Depends(get_db),
     """手动触发一轮到期扫描（不等 60 秒轮询），只执行真正到期的任务。"""
     _ad_gate()
     return await advertiser_scheduler.run_due(reason="manual")
+
+
+@router.get("/advertiser-data/selfcheck")
+async def api_advertiser_selfcheck(_: User = Depends(require_roles(*ROLES))):
+    """V4.189：读取最近一次每日自查快照（接口 / 落库 / 报表三项）。"""
+    _ad_gate()
+    import advertiser_selfcheck
+    return advertiser_selfcheck.latest_report()
+
+
+@router.post("/advertiser-data/selfcheck/run")
+async def api_advertiser_selfcheck_run(_: User = Depends(require_roles(*CAN_EDIT))):
+    """V4.189：手动跑一轮自查（只读上游，不写事实表），供验收与排障。"""
+    _ad_gate()
+    import advertiser_selfcheck
+    return await advertiser_selfcheck.run_selfcheck(trigger="manual")
 
 
 @router.post("/advertiser-data/replay")

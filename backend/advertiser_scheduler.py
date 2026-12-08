@@ -38,6 +38,9 @@ MAX_PAGES = 100            # 单窗口翻页上限，防止游标异常导致死
 PAGE_DELAY_SEC = 1.6       # 200 次 / 5 分钟 ≈ 1.5 秒一次，留余量
 OVERLAP_DAYS = 1           # 相邻分片重叠一天，边界数据由幂等去重吸收
 LOCK_TTL_MINUTES = 15      # 抢占锁过期时间，进程异常退出后自动释放
+RETRY_MINUTES = 30         # V4.189：失败后退避重试，成功才推进正常水位
+ATTEMPT_KEY_PREFIX = "adv_fetch_attempt_"
+SELFCHECK_HOUR = 8         # V4.189：北京时间 08:00 后跑当日自检
 
 _scheduler_task: "asyncio.Task | None" = None
 _run_lock = asyncio.Lock()
@@ -61,6 +64,29 @@ def auto_backfill_enabled() -> bool:
 def page_delay() -> float:
     """独立函数便于测试置 0，不改动生产限流值。"""
     return PAGE_DELAY_SEC
+
+
+def retry_minutes() -> int:
+    """V4.189：失败重试间隔，可用环境变量调整；异常值回落 30 分钟。"""
+    try:
+        return max(1, min(1440, int(os.getenv("ADVERTISER_FETCH_RETRY_MINUTES", "30"))))
+    except (TypeError, ValueError):
+        return RETRY_MINUTES
+
+
+def max_window_days(template_code: str) -> Optional[int]:
+    """V4.189：单次窗口上限来自模板声明；未声明沿用 CJ 的 31 天。"""
+    tpl = advertiser_api.template_by_code(str(template_code or ""))
+    value = (tpl or {}).get("max_window_days")
+    try:
+        n = int(value)
+        return max(2, min(365, n))
+    except (TypeError, ValueError):
+        return None
+
+
+def _next_retry(now: datetime) -> datetime:
+    return now + timedelta(minutes=retry_minutes())
 
 
 def schedule_of(conn: ApiConnection) -> dict:
@@ -159,7 +185,19 @@ def _claim(conn_id: int, now: datetime) -> bool:
 
 
 def _due(db: Session, conn: ApiConnection, sch: dict, now: datetime) -> bool:
-    """按频率判断是否到期；配置的小时按北京时间解释，拉取窗口本身仍按 UTC 计算。"""
+    """按频率判断是否到期；配置的小时按北京时间解释，拉取窗口本身仍按 UTC 计算。
+
+    V4.189：失败只写 attempt 水位并退避 30 分钟，不推进成功水位；
+    这样上游短暂 502/400 时能在当天补拉，又不会每分钟重复打接口。
+    """
+    attempt = _state_value(db, f"{ATTEMPT_KEY_PREFIX}{conn.id}")
+    if attempt:
+        try:
+            last_attempt = datetime.fromisoformat(attempt)
+            if now - last_attempt < timedelta(minutes=retry_minutes()):
+                return False
+        except ValueError:
+            pass
     raw = _state_value(db, f"adv_fetch_last_{conn.id}")
     if not raw:
         return True if sch["frequency"] == "6h" else now.hour >= sch["hour"]
@@ -428,18 +466,32 @@ async def backfill(db: Session, conn: ApiConnection, *, days: Optional[int] = No
         total_days = 90
     total_days = max(1, min(total_days, 365))
     end = datetime.utcnow()
+    template_id = _validate_template(db, conn)
+    limit = max_window_days(template_id)
+    requested_days = total_days
+    days_capped = False
+    step = SLICE_STEP_DAYS
+    if limit and limit < 31:
+        # V4.189：官方明确限制 <31 天的模板（Rakuten Events ≤30 天）必须按
+        # 模板声明收窄分片；再留 1 天边界余量，避免"刚好 30 天"被上游拒绝。
+        cap = max(1, limit - OVERLAP_DAYS)
+        if total_days > cap:
+            total_days = cap
+            days_capped = True
+        step = max(1, min(SLICE_STEP_DAYS, cap - 1))
     start = end - timedelta(days=total_days)
 
     slices: list[tuple[datetime, datetime]] = []
     cursor = start
     while cursor < end:
-        nxt = min(cursor + timedelta(days=SLICE_STEP_DAYS), end)
+        nxt = min(cursor + timedelta(days=step), end)
         piece_start = cursor if not slices else max(start, cursor - timedelta(days=OVERLAP_DAYS))
         slices.append((piece_start, nxt))
         cursor = nxt
 
-    template_id = _validate_template(db, conn)
-    summary = {"connection_id": conn.id, "days": total_days, "slices": len(slices),
+    summary = {"connection_id": conn.id, "days": total_days, "requested_days": requested_days,
+               "days_capped": days_capped, "window_limit_days": limit,
+               "slices": len(slices),
                "ok": True, "fetched": 0, "inserted": 0, "updated": 0,
                "void_recalculated": 0, "runs": [], "errors": []}
     for piece_start, piece_end in slices:
@@ -514,8 +566,15 @@ async def run_due(reason: str = "scheduler") -> dict:
                         before=_window_text(utc_now))
                     task.last_run_at = datetime.utcnow()
                     task.status = "idle" if res["ok"] else "error"
-                    task.next_run_at = _next_run(sch["frequency"], sch["hour"], beijing_naive_now())
-                    _set_state(db, f"adv_fetch_last_{conn.id}", now.isoformat())
+                    # V4.189：失败也要留 attempt 水位并退避；成功才推进正常水位。
+                    # 之前无论成败都写 adv_fetch_last_，上游短暂故障时当天不再补拉。
+                    _set_state(db, f"{ATTEMPT_KEY_PREFIX}{conn.id}", now.isoformat())
+                    if res["ok"]:
+                        _set_state(db, f"adv_fetch_last_{conn.id}", now.isoformat())
+                        task.next_run_at = _next_run(
+                            sch["frequency"], sch["hour"], beijing_naive_now())
+                    else:
+                        task.next_run_at = _next_retry(now)
                     summary["ran"] += 1
                     summary["runs"].append({"connection_id": conn.id,
                                             "mode": "scheduled", **res})
@@ -531,15 +590,26 @@ async def run_due(reason: str = "scheduler") -> dict:
 
 def scheduler_info() -> dict:
     """给前端 / 运维查看调度状态与任务概况。"""
+    import advertiser_selfcheck
+
     db = SessionLocal()
     try:
         tasks = db.query(ApiFetchTask).order_by(ApiFetchTask.id).all()
+        conn_status = {c.id: (c.status or "") for c in db.query(ApiConnection).all()}
+        check = advertiser_selfcheck.latest_report()
         return {
             "enabled": scheduler_enabled(),
             "auto_backfill": auto_backfill_enabled(),
+            "retry_minutes": retry_minutes(),
             "loop_running": bool(_scheduler_task and not _scheduler_task.done()),
+            "selfcheck": {
+                "status": check.get("status", "unavailable"),
+                "checked_at": check.get("checked_at"),
+                "summary": check.get("summary", {}),
+            },
             "tasks": [{
                 "id": t.id, "connection_id": t.connection_id, "name": t.name or "",
+                "connection_status": conn_status.get(t.connection_id, ""),
                 "enabled": bool(t.enabled), "frequency": t.frequency or "daily",
                 "hour": int(t.hour or 0), "lookback_days": int(t.lookback_days or 0),
                 "backfill_days": int(t.backfill_days or 0), "status": t.status or "idle",

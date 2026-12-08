@@ -893,6 +893,8 @@ class ApiTemplateOut(BaseModel):
     # V4.153：模板声明的组合凭据采集规则（前端把多个输入框拼成 token 字符串）
     credential_compose: Optional[dict] = None
     limits: str = ""
+    # V4.189：模板声明的单次日期窗口上限（天），调度回填按此分片。
+    max_window_days: Optional[int] = None
     framework_version: str = ""
     status: str = "active"
     # V4.129：模板声明的明细对象（不是结果包装 PublisherCommissions）

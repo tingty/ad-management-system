@@ -103,6 +103,8 @@ PRESET_TEMPLATES: list[dict] = [
         "query_name": "publisherCommissions",
         "pagination": "maxCommissionId → sinceCommissionId，直到 payloadComplete=true",
         "limits": "日期跨度≤31天；单次≤10000条；200次/5分钟",
+        # V4.189：回填分片上限的唯一事实源（留 1 天边界余量由调度器统一处理）。
+        "max_window_days": 31,
         "framework_version": "advertiser-api/1.0",
         "status": "active",
         # V4.138 / P4：协议能力显式声明（值与历史硬编码一致，行为零变化）
@@ -138,6 +140,7 @@ PRESET_TEMPLATES: list[dict] = [
         "query_name": "transactions",
         "pagination": "无游标；按 startDate/endDate 窗口分片，单次跨度≤31天",
         "limits": "日期跨度≤31天；顶层数组返回；需在 Awin 后台生成 Access Token",
+        "max_window_days": 31,
         "framework_version": "advertiser-api/1.0",
         "status": "active",
         "protocol": {
@@ -232,7 +235,10 @@ PRESET_TEMPLATES: list[dict] = [
         },
         "query_name": "transactions",
         "pagination": "page/limit 分页；本页条数小于 limit 即结束",
-        "limits": "Token 端点 100 次/分钟；Events 默认 limit=100（本模板固定 300）；token-key 生成的 access_token 有效期 3600 秒",
+        "limits": "Token 端点 100 次/分钟；Events 默认 limit=100（本模板固定 300）；token-key 生成的 access_token 有效期 3600 秒；process_date 跨度不得超过 30 天",
+        # V4.189：官方 Events API 明确拒绝 >30 天的 process_date 窗口。
+        # 线上曾按 CJ 的 31 天分片导致 24 次 HTTP 400，回填永远不能完成。
+        "max_window_days": 30,
         "framework_version": "advertiser-api/1.0",
         "status": "active",
         "protocol": {
