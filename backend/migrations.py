@@ -314,36 +314,37 @@ RAKUTEN_FIELD_MAP_SEED = [
 
 
 # ---------------------------------------------------------------------------
-# V4.190：impact.com Partner Report API / Action Listing（mp_action_listing_fast）
-# 字段映射 seed。Impact 是报表式 API：列名由 /Reports/{Id}/MetaData 的 Attributes
-# 动态返回，且带空格与大小写（如 "Action ID"）。官方帮助页给出的样例列名以
-# Action Listing 为准；本 seed 按官方常用列名建模，用户凭据后补到位后需用真实
-# MetaData 校准（列名差异会在 ingest 的「未登记即告警」里暴露，不静默丢列）。
+# V4.192：impact.com 单一模板 impact_agency 字段映射。
+# 列名来自真实账号 GET /Mediapartners/{SID}/Reports/mp_action_listing_fast/MetaData
+# 的 Attributes，以及同步报表的真实 Records（小写 action_date / action_id /
+# sale_amount / Payout，Subid1..3 等）。V4.190 按文档样例写的 "Action ID" /
+# "Advertiser Name" 等列名在真实响应里不存在，会漏掉幂等键，故整份替换。
 # ---------------------------------------------------------------------------
-IMPACT_TEMPLATE_ID = "impact"
-IMPACT_FIELD_MAP_SEED = [
+IMPACT_TEMPLATE_ID = "impact"          # 历史标识：迁移用，不再作为有效模板
+IMPACT_FIELD_MAP_SEED = []             # 旧 seed 停用，避免迁移误重新写入
+IMPACT_AGENCY_TEMPLATE_ID = "impact_agency"
+IMPACT_AGENCY_FIELD_MAP_SEED = [
     # ---- 幂等键与统一报表核心列 ----
-    ("Action ID",              "source_record.external_id",   "direct", "Action 唯一 ID / 幂等键"),
-    ("Action ID",              "fact.commission_id",          "direct", "Action ID 作为佣金流水 ID"),
-    ("Advertiser Name",        "fact.advertiser_name",        "direct", "广告主名称（Program）"),
-    ("Campaign Name",          "fact.campaign_name",          "direct", "活动名称"),
-    ("Order ID",               "fact.order_id",               "direct", "广告主订单号 / 合并键"),
-    ("Action Date",            "fact.event_date",             "utc_date", "转化时间 → 事件日期"),
-    ("Action Status",          "fact.action_status",          "enum_map", "转化状态（locked/pending 等）"),
-    ("Action Type",            "fact.event_name",             "direct", "转化类型（Sale/Lead 等）"),
-    ("Sale Amount",            "fact.sale_amount_usd",        "decimal", "销售金额（币种见 Currency）"),
-    ("Commission Amount",      "fact.commission_amount_usd",  "decimal", "发布者佣金金额"),
+    ("action_id",              "source_record.external_id",   "direct", "Action 唯一 ID / 幂等键（真实列名）"),
+    ("action_id",              "fact.commission_id",          "direct", "Action ID 作为佣金流水 ID"),
+    ("action_id",              "fact.order_id",               "direct", "Action ID 作为订单合并键"),
+    ("Campaign",               "fact.advertiser_name",        "direct", "真实报表以 Campaign 表示广告主/项目名"),
+    ("Campaign",               "fact.campaign_name",          "direct", "活动 / 项目名"),
+    ("action_date",            "fact.event_date",             "utc_date", "转化日期（北京自然日，报表同口径）"),
+    ("Status",                 "fact.action_status",          "direct", "转化状态（Pending/Locked 等）"),
+    ("action_tracker",         "fact.event_name",             "direct", "转化追踪器（Online Sale 等）"),
+    ("sale_amount",            "fact.sale_amount_usd",        "decimal", "销售金额"),
+    ("Payout",                 "fact.commission_amount_usd",  "decimal", "发布者佣金"),
     ("__derived__is_void",     "fact.is_void",                "derived", "按订单净额归零判定取消单"),
-    # ---- 扩展层：报表下钻可查，不挤占统一列 ----
-    ("Currency",               "ext.currency",                "direct", "销售与佣金币种"),
-    ("Program ID",             "ext.program_id",              "direct", "合作项目（广告主）ID"),
-    ("Action Tracker Name",    "ext.action_tracker_name",     "direct", "转化追踪器名称"),
-    ("Sub ID",                 "ext.sub_id",                  "direct", "发布者点击回溯参数"),
-    ("Country",                "ext.country",                 "direct", "转化国家"),
-    ("Click Date",             "ext.click_date",              "direct", "点击时间（待 MetaData 校准格式）"),
-    ("Commission Amount USD",  "ext.commission_amount_usd",   "decimal", "USD 佣金（若报表同时返回原币）"),
-    ("Sale Amount USD",        "ext.sale_amount_usd",         "decimal", "USD 销售额（若报表同时返回原币）"),
-    ("Date Locked",            "ext.date_locked",             "direct", "佣金锁定日期"),
+    # ---- 扩展层：MetaData 声明的真实列全部登记，避免未登记告警 ----
+    ("Tax",                    "ext.tax",                     "decimal", "VAT / GST"),
+    ("promo_code",             "ext.promo_code",              "direct", "优惠码"),
+    ("Subid1",                 "ext.subid1",                  "direct", "点击回溯参数 1"),
+    ("Subid2",                 "ext.subid2",                  "direct", "点击回溯参数 2"),
+    ("Subid3",                 "ext.subid3",                  "direct", "点击回溯参数 3"),
+    ("Sharedid",               "ext.sharedid",                "direct", "共享 ID"),
+    ("action_tracker",         "ext.action_tracker",          "direct", "转化追踪器原文"),
+    ("status_detail",          "ext.status_detail",           "direct", "状态明细（MetaData 声明列）"),
 ]
 
 
@@ -492,9 +493,54 @@ def _migrate_v4150_1(conn) -> str:
 
 
 def _migrate_v4190_1(conn) -> str:
-    """V4.190：impact.com 模板字段映射登记（Action Listing 报表）。"""
+    """V4.190：impact.com 模板字段映射登记（历史版本，V4.192 已整份替换）。"""
     added = _seed_field_map(conn, IMPACT_TEMPLATE_ID, IMPACT_FIELD_MAP_SEED)
-    return f"impact.com 字段映射登记新增 {added} 行（Action Listing）"
+    return f"impact.com 旧字段映射登记 {added} 行（V4.192 已移除）"
+
+
+def _migrate_v4192_1(conn) -> str:
+    """V4.192：替换 Impact(Partner) 为唯一 impact_agency 模板。
+
+    1) 删除 V4.190 按文档样例建的错误映射（真实列名不同，会漏幂等键）；
+    2) 把历史连接 / 事实 / 原始层的 template_id=impact 改为 impact_agency，
+       不让运营已建的连接在模板替换后失联；
+    3) 按真实 MetaData + Records 登记新字段映射。
+    """
+    old, new = IMPACT_TEMPLATE_ID, IMPACT_AGENCY_TEMPLATE_ID
+    insp = inspect(conn)
+    tables = set(insp.get_table_names())
+    if "api_field_map" in tables:
+        conn.execute(text("DELETE FROM api_field_map WHERE template_id=:o"), {"o": old})
+    changed = []
+    column_map = {
+        "api_connection": "template_code",
+        "api_source_record": "template_id",
+        "api_unified_fact": "template_id",
+        "api_fact_item": "template_id",
+        "api_fact_ext": "template_id",
+    }
+    for table, column in column_map.items():
+        if table not in tables:
+            continue
+        if column not in {c["name"] for c in insp.get_columns(table)}:
+            continue
+        n = conn.execute(
+            text(f"UPDATE {table} SET {column}=:n WHERE {column}=:o"),
+            {"n": new, "o": old}).rowcount or 0
+        if n:
+            changed.append(f"{table}:{n}")
+    added = _seed_field_map(conn, new, IMPACT_AGENCY_FIELD_MAP_SEED)
+    return (f"Impact 模板 {old} → {new}（{', '.join(changed) or '无历史数据'}）；"
+            f"新字段映射登记 {added} 行")
+
+
+def _migrate_v4192_2(conn) -> str:
+    """V4.192.2：按真实 MetaData 修正 Campaign 列名大小写（历史 seed 误写小写）。"""
+    conn.execute(text("""DELETE FROM api_field_map
+                         WHERE template_id=:t AND source_path='campaign'"""),
+                 {"t": IMPACT_AGENCY_TEMPLATE_ID})
+    added = _seed_field_map(conn, IMPACT_AGENCY_TEMPLATE_ID, IMPACT_AGENCY_FIELD_MAP_SEED)
+    return f"Impact Campaign 列名修正完成，补登 {added} 行"
 
 
 def _migrate_v4156_1(conn) -> str:
@@ -727,6 +773,8 @@ MIGRATIONS = [
     ("V4.162.1", "advertiser_precise_event_time", _migrate_v4162_1),
     ("V4.175.1", "provider_submitted_at", _migrate_v4175_1),
     ("V4.190.1", "advertiser_impact_field_map", _migrate_v4190_1),
+    ("V4.192.1", "advertiser_impact_agency_template", _migrate_v4192_1),
+    ("V4.192.2", "advertiser_impact_campaign_case", _migrate_v4192_2),
 ]
 
 

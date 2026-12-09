@@ -2,6 +2,25 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.192 Impact 单一模板：Agency Report Export 异步报表与真实列名校准
+**发布日期**：2026-12-09 11:29
+**变更类型**：新增 / 替换 / 删除 / 修复
+**涉及模块**：广告主 API 模板、后端接口、Impact 异步报表引擎、字段映射迁移、广告主调度、凭据脱敏、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：用户选择 A 方案并要求替换现有 Impact(Partner)，只保留 Impact_agency，同时提供真实 SID / Auth Token 用于线上验收。用真实凭据探测发现：Agency 路径全部返回 403，该账号实际是 Mediapartner；Partner 的同步报表与 ReportExport 排队可用，但 Jobs 端点同样 403。按用户确认的「单一模板自动适配」口径，新增独立异步报表引擎：优先 Agency ReportExport，403 自动切 Partner；导出排队后轮询 Jobs 并下载 CSV，Jobs 无权限时如实回退同步报表的 Page/PageSize 分页，不伪造异步成功。真实 MetaData 与 Records 显示旧 seed 按文档样例写的 `Action ID` / `Advertiser Name` 等列名不存在，会导致幂等键缺失，本版整份替换为真实列名并补大小写修正迁移。
+**更新要点**
+- 【新增】`backend/advertiser_impact_agency.py`：实现 ReportExport → Jobs 轮询 → Download(Mode=Stream) 全链路，CSV 解析支持 BOM/空行，同步回退按 Page/PageSize 拉完整 Records；返回与 `test_connection` 完全一致的 envelope，`mode` / `account_type` / `report_id` / `job_id` / `notes` 如实暴露实际链路与失败原因；HTTP Basic 凭据只用于请求，响应与滑窗展示前统一脱敏。
+- 【替换】`PRESET_TEMPLATES` 移除 `impact`，只保留 `impact_agency`（名称「Impact Agency 报表」）。协议声明 `style=async_report`、`account_paths=[Agencies, Mediapartners]`、Agency/Partner 报表 ID 映射与 `external_id_path=action_id`；`requires_cid()` 继续返回 False，前端按模板字段自动采集 SID/Auth Token，不改表单结构。
+- 【修复】字段映射按真实账号 MetaData 与 Records 重建：`action_id` 作幂等键 / 佣金流水 ID / 订单合并键，`Campaign` 映射广告主与活动名，`action_date` / `Status` / `action_tracker` / `sale_amount` / `Payout` 映射统一列，`Tax` / `promo_code` / `Subid1..3` / `Sharedid` / `status_detail` 进扩展层。真实 6 条记录验证零未登记告警、全部落库为 inserted。
+- 【新增】迁移 `V4.192.1` / `V4.192.2`：删除旧 Impact 错误映射，把历史连接与事实/原始层 `impact` 模板标识迁移为 `impact_agency`，登记新映射并修正 `Campaign` 大小写；迁移幂等，重复执行不重复建行。
+- 【新增】`test_advertiser_impact_agency_v4192` 专项 10 项：模板替换、凭据拆分与脱敏、北京含两端日期窗口、CSV 解析、Agency 异步全链路、Jobs 403 回退 Partner 同步、双路径失败如实报错、`test_connection` 路由、真实列名映射与迁移、前端契约。
+**本次优化与更改的功能 / 模块**
+- 【新增】广告主数据现可用一个 Impact 模板适配 Agency 与 Partner 两类账号；有 Jobs 权限时走官方推荐的异步导出，无权限时自动回退同步报表，运营侧无需感知账号类型差异。
+- 【优化】Impact 逐笔转化数据按真实列名落库，幂等键不再缺失；报表可正确展示广告主、事件日期、状态、销售额与佣金。
+**影响范围**
+- 只替换 Impact 模板与 Impact 相关映射/迁移，CJ/Awin/PartnerStack/Rakuten 链路与 UI 布局不变；历史 Impact 连接自动迁移到新模板标识，不需用户重建连接。凭据仍加密入库、不回显、不写日志。单次窗口上限 31 天保持原值。不触发任何付费动作。
+**验证**
+- 专项 `test_advertiser_impact_agency_v4192` 10/10 通过；CID 契约 11/11 通过；本地真实凭据端到端：Agency 403 → Partner ReportExport QUEUED → Jobs 403 → 同步报表 200，6 条真实记录全部落库、零未登记字段告警，默认超时 20 秒内完成。全量与前端 build、发版校验结果见发布记录。
+
 ## V4.191 修复无 CID 模板编辑保存报 400
 **发布日期**：2026-12-09 10:08
 **变更类型**：修复

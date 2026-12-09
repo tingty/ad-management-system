@@ -68,7 +68,7 @@ class TestRequiresCidContract(unittest.TestCase):
         import advertiser_api as a
         self.assertTrue(a.requires_cid("cj_publisher_commissions"))
         self.assertTrue(a.requires_cid("awin_publisher_transactions"))
-        self.assertFalse(a.requires_cid("impact"))
+        self.assertFalse(a.requires_cid("impact_agency"))
         self.assertFalse(a.requires_cid("partnerstack"))
         self.assertFalse(a.requires_cid("rakuten_advertising"))
 
@@ -93,7 +93,7 @@ class TestPatchConnectionCid(_IsolatedDB):
                 cid=cid_row_id, body=payload, db=db, user=self.user))
 
     def test_impact_empty_cid_allowed(self):
-        rid = self._make_connection("impact", cid="")
+        rid = self._make_connection("impact_agency", cid="")
         out = self._patch(rid, self.ApiConnectionUpdate(cid=""))
         self.assertEqual(out["cid"], "")
 
@@ -108,7 +108,7 @@ class TestPatchConnectionCid(_IsolatedDB):
         self.assertEqual(out["cid"], "")
 
     def test_impact_nonempty_cid_still_stored(self):
-        rid = self._make_connection("impact", cid="")
+        rid = self._make_connection("impact_agency", cid="")
         out = self._patch(rid, self.ApiConnectionUpdate(cid=" SomeID "))
         self.assertEqual(out["cid"], "SomeID")
 

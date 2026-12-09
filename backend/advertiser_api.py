@@ -302,21 +302,18 @@ PRESET_TEMPLATES: list[dict] = [
         },
     },
     {
-        # V4.190：impact.com（Partner / Mediapartner 视角）。官方资料：
-        #   - https://help.impact.com/other/reference-documentation/check-a-reports-api-availability
-        #   - https://integrations.impact.com/partner-api-reference/reference/reports/reports
-        # 关键口径：Impact 不是"固定流水接口"，而是报表式 API——
-        #   1) GET /Mediapartners/{SID}/Reports 列出报表（ApiAccessible=true 才能跑）；
-        #   2) GET /Reports/{Id}/MetaData 返回该报表的字段契约（列名动态）；
-        #   3) GET /Reports/{Id}?START_DATE=&END_DATE= 同步返回 Records 数组（≤20000 行）。
-        # 本模板取 Action Listing（mp_action_listing_fast）作为逐笔佣金流水，
-        # 与 CJ PublisherCommission / Awin transactions 的"流量主佣金"口径一致。
-        # 认证：HTTP Basic，Account SID 作用户名、Auth Token 作密码；SID 同时在 URL path。
-        # 范围：用户确认先做同步按天分片，不接异步 ReportExport/Jobs 链路。
-        "code": "impact",
-        "name": "Impact",
+        # V4.192：impact.com 单一模板（替换 V4.190 的 Partner 同步模板）。
+        # 官方资料：
+        #   - https://integrations.impact.com/agency-v3/reference/reportexport/report-export
+        #   - https://integrations.impact.com/impact-agency/reference/download-a-job-result
+        # 关键口径：ReportExport 排队 → Jobs 轮询 → Download(Stream) 是官方推荐链路；
+        # 优先 Agency（agency_action_listing），403 自动切 Partner（mp_action_listing_fast）。
+        # 实测存在「可排队但 Jobs 端点无权限」的账号，此时如实回退同步 /Reports，
+        # 不伪造异步成功。异步/同步都由 advertiser_impact_agency 统一承接。
+        "code": "impact_agency",
+        "name": "Impact Agency 报表",
         "vendor": "impact.com",
-        "description": "读取 impact.com Partner Report API 的 Action Listing 逐笔转化佣金（含广告主、活动、销售金额、佣金与状态）。",
+        "description": "读取 impact.com Report Export 异步导出的 Action Listing 逐笔转化佣金；Agency 优先、Partner 自动适配，Jobs 无权限时回退同步报表。",
         "record_object": "Action",
         "record_object_desc": "impact.com action: one credited conversion with sale and commission amounts.",
         "method": "GET",
@@ -326,8 +323,7 @@ PRESET_TEMPLATES: list[dict] = [
             {"key": "sid", "label": "Account SID", "type": "text", "required": True},
             {"key": "auth_token", "label": "Auth Token", "type": "password", "required": True},
         ],
-        # 前端把 SID / Auth Token 拼成 basic:sid|auth_token 存入 token 列；
-        # 报表 ID 取协议 path_values 固定默认 mp_action_listing_fast（仅 Action Listing）。
+        # 前端把 SID / Auth Token 拼成 basic:sid|auth_token 存入 token 列。
         "credential_compose": {
             "target": "token",
             "prefix": "basic:",
@@ -335,23 +331,19 @@ PRESET_TEMPLATES: list[dict] = [
             "parts": ["sid", "auth_token"],
         },
         "query_name": "action_listing",
-        "pagination": "同步报表无游标，按 START_DATE/END_DATE 窗口分片；单次≤20000 行，超出需 ReportExport。",
-        "limits": "HTTP Basic 认证；START_DATE/END_DATE 为 YYYY-MM-DD；同步报表固定 20000 行上限；503 带 Retry-After；超限用 ReportExport 异步导出。",
+        "pagination": "ReportExport → Jobs → Download（CSV）；Jobs 不可用时回退 Reports 的 Page/PageSize 分页。",
+        "limits": "HTTP Basic；START_DATE/END_DATE 为 YYYY-MM-DD 且包含两端；同步回退单页 20000 行；窗口上限 31 天。",
         "max_window_days": 31,
         "framework_version": "advertiser-api/1.0",
         "status": "active",
         "protocol": {
-            "style": "rest", "http_method": "GET", "auth": "basic", "cid_in": "none",
-            # {sid} 由 HTTP Basic 用户名注入，{report_id} 取 path_values 固定默认。
-            "path_template": "Mediapartners/{sid}/Reports/{report_id}",
-            "path_values": {"report_id": "mp_action_listing_fast"},
-            "records_path": "Records",
-            "count_path": "",
-            "cursor_path": "",
-            "complete_path": "",
+            "style": "async_report", "http_method": "GET", "auth": "basic", "cid_in": "none",
+            "account_paths": ["Agencies", "Mediapartners"],
+            "report_ids": {"Agencies": "agency_action_listing",
+                           "Mediapartners": "mp_action_listing_fast"},
             "date_params": {"since": "START_DATE", "before": "END_DATE"},
             "date_value_format": "date_only",
-            "external_id_path": "Action ID",
+            "external_id_path": "action_id",
         },
     },
 ]
@@ -671,6 +663,15 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
         return _env(ok=False, error="API Token 必填", count=0, http_code=0, url=url)
     if requires_cid(template_code) and not cid:
         return _env(ok=False, error="该模板要求的发布者 ID 必填", count=0, http_code=0, url=url)
+
+    # V4.192：Impact 走独立异步报表引擎（ReportExport / Jobs / Download + 同步回退），
+    # 返回与本函数完全一致的 envelope，调度层无需感知链路差异。
+    if (tpl.get("protocol") or {}).get("style") == "async_report":
+        import advertiser_impact_agency
+        return await advertiser_impact_agency.fetch_window(
+            template_code=template_code, endpoint=endpoint, token=token,
+            since_event_date=since_event_date, before_event_date=before_event_date,
+            timeout_sec=timeout_sec, full_records=full_records)
 
     # V4.150：模板可按声明完成凭据交换；普通 Token 直接透传，既有渠道零变化。
     try:
