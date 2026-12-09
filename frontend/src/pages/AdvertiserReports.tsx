@@ -302,10 +302,11 @@ function DrilldownDrawer({ data, onClose }: { data: ReportDrilldown; onClose: ()
                 <h4>商品明细</h4><span className="ad-drawer-sec-note">ApiFactItem</span></div>
               <div className="ad-sample-wrap">
                 <table className="ad-sample-table">
-                  <thead><tr><th>SKU</th><th>数量</th><th>单价</th><th>佣金</th></tr></thead>
+                  <thead><tr><th>产品名称</th><th>SKU</th><th>数量</th><th>商品销售额</th><th>商品佣金</th></tr></thead>
                   <tbody>
                     {(data.items || []).map((it, i) => (
-                      <tr key={i}><td><code>{String(it.sku ?? '—')}</code></td><td>{String(it.quantity ?? '—')}</td>
+                      <tr key={i}><td>{String(it.item_name ?? '—')}</td><td><code>{String(it.sku ?? '—')}</code></td>
+                        <td>{String(it.quantity ?? '—')}</td>
                         <td>{String(it.unit_price_usd ?? '—')}</td><td>{String(it.commission_usd ?? '—')}</td></tr>
                     ))}
                   </tbody>

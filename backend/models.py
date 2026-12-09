@@ -530,6 +530,7 @@ class ApiFactItem(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     fact_id = Column(Integer, nullable=False, index=True)
     sku = Column(String(128), nullable=True)
+    item_name = Column(String(255), nullable=True)  # V4.193：Impact SKU 报表产品名称
     quantity = Column(Integer, nullable=True)
     unit_price_usd = Column(Numeric(18, 6), nullable=True)   # perItemSaleAmountUsd 精确值
     commission_usd = Column(Numeric(18, 6), nullable=True)

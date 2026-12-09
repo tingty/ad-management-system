@@ -121,7 +121,7 @@ class TestImpactTemplate(unittest.TestCase):
         self.assertEqual(proto["account_paths"], ["Agencies", "Mediapartners"])
         self.assertEqual(proto["report_ids"], {
             "Agencies": "agency_action_listing",
-            "Mediapartners": "mp_action_listing_fast",
+            "Mediapartners": "mp_action_listing_sku",
         })
         self.assertEqual(proto["external_id_path"], "action_id")
 
@@ -180,7 +180,7 @@ class TestImpactFetch(unittest.TestCase):
                 "QueuedUri": "/Mediapartners/SID123/Jobs/JOB-2"})),
             ("/Mediapartners/SID123/Jobs/JOB-2/Download", _Resp(403, {"status": 403})),
             ("/Mediapartners/SID123/Jobs/JOB-2", _Resp(403, {"status": 403})),
-            ("/Mediapartners/SID123/Reports/mp_action_listing_fast", _Resp(200, {
+            ("/Mediapartners/SID123/Reports/mp_action_listing_sku", _Resp(200, {
                 "@total": "1", "@numpages": "1", "Records": [JSON_RECORD]})),
         ]
         with _patch_client(routes, self.calls), mock.patch.object(impact.asyncio, "sleep", new=mock.AsyncMock()):

@@ -374,6 +374,42 @@ def _detail_columns(db: Session) -> tuple[list[str], list[dict]]:
     return query_cols, visible
 
 
+# V4.193：Impact 双报表商品摘要列（来自 api_fact_ext，非 20 个统一业务字段）。
+PRODUCT_SUMMARY_COLUMNS = [
+    {"column_key": "product_names", "label": "产品名称", "format": "text", "unit": ""},
+    {"column_key": "sku_summary", "label": "SKU", "format": "text", "unit": ""},
+    {"column_key": "item_count", "label": "商品数", "format": "int", "unit": ""},
+    {"column_key": "item_sale_amount", "label": "商品销售额", "format": "decimal2", "unit": ""},
+    {"column_key": "item_commission", "label": "商品佣金", "format": "decimal2", "unit": ""},
+    {"column_key": "order_completion_time", "label": "订单完成时间", "format": "text", "unit": ""},
+    {"column_key": "promotion_evidence", "label": "推广归因", "format": "text", "unit": ""},
+]
+PRODUCT_SUMMARY_KEYS = [c["column_key"] for c in PRODUCT_SUMMARY_COLUMNS]
+
+
+def _product_summaries(db: Session, fact_ids: list[int]) -> dict[int, dict]:
+    """按事实行 id 读取商品摘要；没有扩展数据的模板返回空，不影响既有渠道。"""
+    if not fact_ids:
+        return {}
+    rows = db.execute(
+        text("SELECT fact_id, data_json FROM api_fact_ext WHERE fact_id IN :ids").bindparams(
+            __import__("sqlalchemy").bindparam("ids", expanding=True)),
+        {"ids": fact_ids}).mappings().all()
+    out: dict[int, dict] = {}
+    for row in rows:
+        data = _parse_json(row["data_json"])
+        if isinstance(data, dict):
+            out[row["fact_id"]] = {k: data.get(k) for k in PRODUCT_SUMMARY_KEYS}
+    return out
+
+
+def _display_columns(visible_cols: list[dict]) -> list[dict]:
+    """商品摘要列追加到配置列之后；表头仍由配置驱动，不改统一 20 业务字段。"""
+    keys = {c["column_key"] for c in visible_cols}
+    return visible_cols + [dict(c) for c in PRODUCT_SUMMARY_COLUMNS
+                           if c["column_key"] not in keys]
+
+
 def _detail_where(ids: list[int], *, connection_id: Optional[int] = None,
                   date_from: Optional[str] = None, date_to: Optional[str] = None,
                   date_to_exclusive: Optional[str] = None,
@@ -450,6 +486,7 @@ def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
             __import__("sqlalchemy").bindparam("ids", expanding=True)),
         {**params, "lim": page_size, "off": offset},
     ).mappings().all()
+    summaries = _product_summaries(db, [int(r["id"]) for r in rows])
 
     def _row(r):
         out = {}
@@ -465,11 +502,12 @@ def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
         precise_day = _beijing_date(r["event_at_utc"])
         if precise_day and "event_date" in out:
             out["event_date"] = precise_day
+        out.update(summaries.get(int(r["id"]), {}))
         return out
 
     return {
         "rows": [_row(r) for r in rows],
-        "columns": visible_cols,
+        "columns": _display_columns(visible_cols),
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -501,7 +539,7 @@ def drilldown(db: Session, owner_id: int, fact_id: int) -> dict:
         return out
 
     items = db.execute(
-        text("SELECT sku, quantity, unit_price_usd, commission_usd, ext_json "
+        text("SELECT sku, item_name, quantity, unit_price_usd, commission_usd, ext_json "
              "FROM api_fact_item WHERE fact_id=:fid ORDER BY id"), {"fid": fact_id},
     ).mappings().all()
     ext = db.execute(
@@ -615,7 +653,8 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
         params,
     ).scalar() or 0)
 
-    query_cols, visible_cols = _detail_columns(db)
+    query_cols, base_visible_cols = _detail_columns(db)
+    visible_cols = _display_columns(base_visible_cols)
     cols = ", ".join(f"f.{c}" for c in query_cols)
     limit = min(total, EXPORT_MAX_ROWS)
     rows = db.execute(
@@ -626,6 +665,7 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
             __import__("sqlalchemy").bindparam("ids", expanding=True)),
         {**params, "lim": limit},
     ).mappings().all()
+    summaries = _product_summaries(db, [int(r["id"]) for r in rows])
 
     header = [c["label"] for c in visible_cols]
     data = []
@@ -633,8 +673,12 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
         precise_day = _beijing_date(r["event_at_utc"])
         cells = []
         for c in visible_cols:
-            value = r[c["column_key"]]
-            if c["column_key"] == "event_date" and precise_day:
+            key = c["column_key"]
+            if key in PRODUCT_SUMMARY_KEYS:
+                value = summaries.get(int(r["id"]), {}).get(key)
+            else:
+                value = r[key]
+            if key == "event_date" and precise_day:
                 value = precise_day
             cells.append(_csv_value(value, c))
         data.append(cells)

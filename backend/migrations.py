@@ -543,6 +543,63 @@ def _migrate_v4192_2(conn) -> str:
     return f"Impact Campaign 列名修正完成，补登 {added} 行"
 
 
+# ---------------------------------------------------------------------------
+# V4.193：Impact 双报表（Advanced Action Listing + Action SKU Listing）
+# 订单级归因字段 + 商品级产品名称/SKU/数量/金额/佣金，均来自真实 MetaData 列名。
+# ---------------------------------------------------------------------------
+IMPACT_DUAL_REPORT_FIELD_MAP_SEED = [
+    # 订单级：幂等键 / 订单号 / 金额 / 状态 / 精确时间 / 归因证据
+    ("action_id",          "source_record.external_id",    "direct",       "Action 唯一 ID / 幂等键"),
+    ("action_id",          "fact.commission_id",           "direct",       "Action ID 作为佣金流水 ID"),
+    ("OID",                "fact.order_id",                "direct",       "品牌订单号；为空时由引擎回退为 ActionId"),
+    ("raw_oid",            "ext.raw_oid",                  "direct",       "上游 OID 原文（空值如实保留）"),
+    ("Campaign",           "fact.advertiser_name",         "direct",       "广告主 / 项目名"),
+    ("Campaign",           "fact.campaign_name",           "direct",       "活动 / 项目名"),
+    ("action_date",        "fact.event_date",              "utc_date",     "转化完成日期（北京自然日）"),
+    ("event_at_utc",       "fact.event_at_utc",            "utc_datetime", "转化完成精确时刻（naive UTC）"),
+    ("Status",             "fact.action_status",           "direct",       "转化状态（Pending / New / Locked）"),
+    ("action_tracker",     "fact.event_name",              "direct",       "事件类型（Online Sale 等）"),
+    ("sale_amount",        "fact.sale_amount_usd",         "decimal",      "订单销售金额"),
+    ("Payout",             "fact.commission_amount_usd",   "decimal",      "订单佣金金额"),
+    ("__derived__is_void", "fact.is_void",                 "derived",      "按订单净额归零判定取消单"),
+    ("Tax",                "ext.tax",                      "decimal",      "VAT / GST"),
+    ("promo_code",         "ext.promo_code",               "direct",       "优惠码"),
+    ("Subid1",             "ext.subid1",                   "direct",       "归因参数 1"),
+    ("Subid2",             "ext.subid2",                   "direct",       "归因参数 2"),
+    ("Subid3",             "ext.subid3",                   "direct",       "归因参数 3"),
+    ("Sharedid",           "ext.sharedid",                 "direct",       "Shared ID 归因证据"),
+    ("status_detail",      "ext.status_detail",            "direct",       "状态明细原文"),
+    ("Referral_Date",      "ext.referral_date",            "direct",       "点击 / 归因日期"),
+    ("Locking_Date",       "ext.locking_date",             "direct",       "佣金锁定日期"),
+    # 商品级：产品子表（一条商品一行）
+    ("items[].Sku",        "item.sku",                     "direct",       "商品 SKU"),
+    ("items[].ItemName",   "item.item_name",               "direct",       "订单产品名称"),
+    ("items[].Quantity",   "item.quantity",                "direct",       "购买数量"),
+    ("items[].SaleAmount", "item.unit_price_usd",          "decimal",      "商品销售额"),
+    ("items[].Earnings",   "item.commission_usd",          "decimal",      "商品佣金"),
+    # 商品级扩展：报表明细摘要列与导出列
+    ("items[].ActionId",         "ext.item_action_ids",    "direct",       "商品所属 ActionId"),
+    ("items[].Category",         "ext.item_categories",    "direct",       "商品类目"),
+    ("items[].OriginalSaleAmount", "ext.item_original_amounts", "decimal", "商品原始销售额"),
+    ("items[].PayableStatus",    "ext.item_payable_status", "direct",      "商品付款状态"),
+    ("items[].PromoCode",        "ext.item_promo_codes",   "direct",       "商品级优惠码"),
+    ("product_names",      "ext.product_names",            "direct",       "产品名称摘要（明细/导出列）"),
+    ("sku_summary",        "ext.sku_summary",              "direct",       "SKU 摘要（明细/导出列）"),
+    ("item_count",         "ext.item_count",               "direct",       "商品行数"),
+    ("item_sale_amount",   "ext.item_sale_amount",         "decimal",      "商品销售额合计"),
+    ("item_commission",    "ext.item_commission",          "decimal",      "商品佣金合计"),
+    ("order_completion_time", "ext.order_completion_time", "direct",       "订单完成时间原文"),
+    ("promotion_evidence", "ext.promotion_evidence",       "direct",       "推广归因证据（广告主+SubId+SharedId）"),
+]
+
+
+def _migrate_v4193_1(conn) -> str:
+    """V4.193.1：登记 Impact 双报表字段映射；不覆盖 V4.192 既有映射。"""
+    added = _seed_field_map(conn, IMPACT_AGENCY_TEMPLATE_ID,
+                            IMPACT_DUAL_REPORT_FIELD_MAP_SEED)
+    return f"Impact 双报表字段映射登记新增 {added} 行（产品名称/SKU/归因证据）"
+
+
 def _migrate_v4156_1(conn) -> str:
     """V4.156.1：报表新增「广告主（连接名）」「模板」两列。
 
@@ -775,6 +832,7 @@ MIGRATIONS = [
     ("V4.190.1", "advertiser_impact_field_map", _migrate_v4190_1),
     ("V4.192.1", "advertiser_impact_agency_template", _migrate_v4192_1),
     ("V4.192.2", "advertiser_impact_campaign_case", _migrate_v4192_2),
+    ("V4.193.1", "advertiser_impact_dual_report", _migrate_v4193_1),
 ]
 
 

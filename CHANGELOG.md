@@ -2,6 +2,26 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.193 Impact 双报表：产品名称、金额、佣金与推广归因逐笔落地
+**发布日期**：2026-12-09 14:36
+**变更类型**：新增 / 优化 / 修复
+**涉及模块**：广告主 API 模板、Impact 双报表引擎、字段映射迁移、统一事实表商品子表、广告主报表明细与导出、前端明细弹窗、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：按用户确认口径把 Impact 单一模板的拉取链路从「订单级单报表」改造成「Advanced Action Listing + Action SKU Listing 双报表关联」。真实凭据探测确认 Actions/Items 接口返回 403，但两张官方报表可访问：订单级报表提供归因到本 Partner 账号的 ActionId、Campaign、ActionDate、SubId1/SharedId、销售金额与佣金；商品级报表提供 ItemName、SKU、Quantity、SaleAmount、Earnings。两表按 ActionId 关联后一条 Action 落一条统一事实行，商品进商品子表；订单完成时间精确到分钟，OID 为空时如实以 ActionId 兜底，原始 OID 保留到扩展层。
+**更新要点**
+- 【新增】`backend/advertiser_impact_agency.py` 双报表引擎：订单级与商品级均走 Agency 优先 / Partner 回退、ReportExport → Jobs → Download（CSV）优先 / 同步 Report 分页兜底；按 ActionId 合并，输出 `product_names` / `sku_summary` / `item_count` / `item_sale_amount` / `item_commission` / `order_completion_time` / `promotion_evidence`，并统计商品覆盖率与未匹配商品行，不伪造缺失数据。
+- 【优化】模板声明新增 `sku_report_ids`、`join_key=ActionId`、`item_path=items[]`；订单级 Partner 报表切为含归因字段的 `mp_action_listing_sku`，商品级为 `mp_action_sku_listing`。
+- 【新增】迁移 `V4.193.1`：登记双报表字段映射，覆盖订单号兜底、精确完成时间、归因证据、商品 SKU/名称/数量/销售额/佣金；`api_fact_item` 新增 `item_name` 列，由 `ensure_schema()` 幂等补列。
+- 【优化】广告主报表明细与导出在配置列之后追加产品名称、SKU、商品数、商品销售额、商品佣金、订单完成时间、推广归因七列；明细弹窗商品表增加产品名称列；不改变统一 20 业务字段口径。
+- 【新增】`test_advertiser_impact_dual_report_v4193` 专项：双报表声明、ActionId 合并、订单完成时间 UTC 归一、推广归因证据、字段映射零未登记、商品子表与扩展层落库、明细/导出的商品摘要列。
+**本次优化与更改的功能 / 模块**
+- 【新增】广告主 API 模块现在能从 Impact 获取每个推广转化订单的产品名称、SKU、数量、商品销售额、商品佣金、订单完成时间与推广归因证据，并在报表/导出中查看。
+- 【优化】同一 Action 多商品时只产生一条事实行、多条商品子表行，避免订单数与佣金被重复统计；商品销售额/佣金合计与订单级金额在真实数据中逐单一致。
+- 【修复】商品覆盖率不再按商品行数除以订单数计算，改为有商品明细的订单数除以订单数，不会出现超过 100% 的覆盖率。
+**影响范围**
+- 仅改 Impact 模板与 Impact 双报表链路、商品子表新增列、报表新增摘要列；CJ/Awin/PartnerStack/Rakuten 的拉取、字段映射与报表列不变。凭据仅用于接口请求与当前会话验证，不写入代码、测试、仓库文件、日志或长期记忆；不触发任何付费动作。
+**验证**
+- 专项 `test_advertiser_impact_dual_report_v4193` + V4.192 旧专项共 14/14 通过；真实凭据本地端到端：10 个订单、13 条商品行全部按 ActionId 关联，零未登记字段、零落库告警，订单金额与商品金额逐单一致，归因证据包含 Campaign / SubId1 / SharedId。全量与前端 build、发版校验结果见发布记录。
+
 ## V4.192 Impact 单一模板：Agency Report Export 异步报表与真实列名校准
 **发布日期**：2026-12-09 11:29
 **变更类型**：新增 / 替换 / 删除 / 修复
