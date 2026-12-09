@@ -2,6 +2,21 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.191 修复无 CID 模板编辑保存报 400
+**发布日期**：2026-12-09 10:08
+**变更类型**：修复
+**涉及模块**：广告主连接编辑、前端连接表单、后端接口、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：用户反馈新建 Impact 连接后编辑保存提示「请求失败 400: CID 不能为空」，但 Impact 模板按官方文档无需 CID。核实后确认：创建连接链路按模板 `requires_cid()` 判断（Impact 返回 False，不校验 CID），而 PATCH 更新链路却硬编码要求 cid 非空，两处口径不一致。前端编辑保存无条件提交空 cid，触发后端 400。修复为两侧统一按模板声明决定 CID 必填与否。
+**更新要点**
+- 【修复】后端 PATCH 连接（`api_advertiser_connection_update`）改为按 `advertiser_api.requires_cid(r.template_code)` 判断：有 cid 值则保存；空值时仅 CJ/Awin 等显式声明 cid 的模板报 400，Impact/PartnerStack/Rakuten 等无 CID 模板放行并置空 cid。消除创建/编辑口径不一致。
+- 【修复】前端 `saveEdit` 的 payload 不再无条件提交 `cid`：仅当 `cidRequired(editingTemplate)` 为真时才带该字段，避免无 CID 模板误传空串；既有的 `cidRequired` 前置校验保持不变。
+**本次优化与更改的功能 / 模块**
+- 【修复】Impact / PartnerStack / Rakuten 连接创建后即可正常编辑名称、Endpoint、Token、定时设置并保存，不再误报 CID 必填；CJ / Awin 的 CID 必填约束保持不变。
+**影响范围**
+- 只调整 CID 必填判定口径，不改动 CJ/Awin 行为，不改模板定义与协议层，不改 UI 布局与流程，不触发付费动作。
+**验证**
+- 专项 `test_advertiser_cid_optional_v4191` 11/11 通过（模板声明、PATCH 真实行为、需 CID 仍强制、前端 payload 契约）；广告主相关回归 20 组全过；全量 1270 项执行，3 failures/6 errors 均为已知环境基线（ffmpeg 缺失、merge_v4119、login_logs/task_panel 污染），无 CID/广告主相关失败；前端 build、发版校验通过。
+
 ## V4.190 新增 Impact（impact.com）广告主数据模板
 **发布日期**：2026-12-08 17:14
 **变更类型**：新增

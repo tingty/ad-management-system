@@ -233,8 +233,11 @@ export default function AdvertiserApi() {
     setSavingEdit(true); setMsg(null)
     try {
       const payload: Record<string, string> = {
-        name: editForm.name.trim(), cid: editForm.cid.trim(), endpoint: editForm.endpoint.trim(),
+        name: editForm.name.trim(), endpoint: editForm.endpoint.trim(),
       }
+      // V4.191：仅模板声明了 CID 才提交该字段；Impact/PartnerStack/Rakuten 无 CID，
+      // 提交空串会被后端判为空值校验失败（无 CID 模板现按模板声明放行，前端也不再误传）。
+      if (cidRequired(editingTemplate)) payload.cid = editForm.cid.trim()
       if (nextToken) payload.token = nextToken
       await advertiserApi.updateConnection(editingId, payload)
       setEditingId(null)

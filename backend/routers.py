@@ -4527,9 +4527,15 @@ async def api_advertiser_connection_update(cid: int, body: ApiConnectionUpdate,
         r.name = body.name.strip()[:128] or r.name
     if body.cid is not None:
         v = body.cid.strip()
-        if not v:
+        # V4.191：CID 是否必填由模板声明决定，与创建链路 requires_cid() 口径一致。
+        # Impact / PartnerStack / Rakuten 等无 CID 模板，编辑保存时前端提交空 cid，
+        # 此处不得强制非空；仅 CJ / Awin 等显式声明 cid 的模板才校验。
+        if v:
+            r.cid = v[:64]
+        elif advertiser_api.requires_cid(r.template_code):
             raise HTTPException(400, "CID 不能为空")
-        r.cid = v[:64]
+        else:
+            r.cid = ""
     if body.endpoint is not None:
         r.endpoint = body.endpoint.strip()[:512] or r.endpoint
     if body.token:
