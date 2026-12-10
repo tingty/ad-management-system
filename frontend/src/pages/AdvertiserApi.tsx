@@ -93,6 +93,31 @@ function pretty(value: unknown): string {
   try { return JSON.stringify(value, null, 2) } catch { return String(value) }
 }
 
+// V4.195：CSV 响应按表格预览；Quoted comma 用简易状态机处理，长文本只取前 20 行。
+function csvPreview(text: string): string[][] {
+  const lines = String(text || '').replace(/^\ufeff/, '').split(/\r?\n/).filter(Boolean).slice(0, 21)
+  const rows: string[][] = []
+  for (const line of lines) {
+    const cells: string[] = []
+    let cur = ''; let quoted = false
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i]
+      if (ch === '"') {
+        if (quoted && line[i + 1] === '"') { cur += '"'; i += 1 } else quoted = !quoted
+      } else if (ch === ',' && !quoted) { cells.push(cur); cur = '' } else cur += ch
+    }
+    cells.push(cur)
+    rows.push(cells)
+  }
+  return rows
+}
+
+function looksLikeCsv(value: unknown, text: string): boolean {
+  if (value && typeof value === 'object') return false
+  const first = String(text || '').split(/\r?\n/).find(Boolean) || ''
+  return first.includes(',') && !first.trimStart().startsWith('{') && !first.trimStart().startsWith('[')
+}
+
 // V4.153：采集层凭据拼接。只在模板声明 credential_compose 时启用，
 // 其余渠道仍走原 token 输入框，行为与 V4.152 完全一致。
 function composeKeys(tpl: ApiTemplate | undefined): string[] {
@@ -381,6 +406,7 @@ export default function AdvertiserApi() {
   const drawerResult = testDrawer?.result || null
   const drawerStatus = testDrawer?.loading ? 'idle' : drawerResult?.ok ? 'ok' : 'fail'
   const sampleRecords = (drawerResult?.sample_records || []) as Record<string, any>[]
+  const callChain = drawerResult?.request_calls || []
   // V4.159：抽屉文案按「当前连接 → 模板」动态推导，不再写死 CJ 的 PublisherCommission / GraphQL / Bearer。
   const drawerConn = testDrawer ? connections.find(c => c.id === testDrawer.id) : undefined
   const drawerTpl = templates.find(t => t.code === drawerConn?.template_code)
@@ -556,9 +582,78 @@ export default function AdvertiserApi() {
                 </details>
               </section>
 
+              {callChain.length > 0 && (
+                <section className="ad-drawer-sec">
+                  <div className="ad-drawer-sec-head">
+                    <span className="ad-step">02</span>
+                    <h4>接口请求链路</h4>
+                    <span className="ad-drawer-sec-note">{callChain.length} 次调用 · 凭据已脱敏</span>
+                  </div>
+                  <div className="ad-call-list">
+                    {callChain.map((call, idx) => {
+                      const csv = looksLikeCsv(call.response, String(call.response_text || ''))
+                      const csvRows = csv ? csvPreview(String(call.response_text || '')) : []
+                      const failed = call.status === 'failed' || call.http_code >= 400
+                      const statusClass = call.status === 'info' ? 'idle' : failed ? 'fail' : 'ok'
+                      const params = call.params || {}
+                      const hasParams = Object.keys(params).length > 0
+                      return (
+                        <article className="ad-call-card" key={`${call.step}-${idx}`}>
+                          <header className="ad-call-head">
+                            <span className="ad-call-no">{String(call.step || idx + 1).padStart(2, '0')}</span>
+                            <b>{call.label || '接口调用'}</b>
+                            <span className={`ad-status ${statusClass}`}>
+                              {call.status === 'info' ? '说明' : failed ? '失败' : '成功'}
+                            </span>
+                            <span className="ad-call-meta">HTTP {call.http_code || '—'}</span>
+                            {call.duration_ms > 0 && <span className="ad-call-meta">{call.duration_ms}ms</span>}
+                            {call.record_count > 0 && <span className="ad-call-meta">{call.record_count} 条</span>}
+                          </header>
+                          <div className="ad-url-bar">
+                            <span className="ad-method">{call.method || 'GET'}</span>
+                            <code>{call.url || '—'}</code>
+                          </div>
+                          {hasParams && (
+                            <details className="ad-drawer-details">
+                              <summary>请求参数</summary>
+                              <pre>{pretty(params)}</pre>
+                            </details>
+                          )}
+                          {call.request_body !== null && call.request_body !== undefined && (
+                            <details className="ad-drawer-details">
+                              <summary>请求内容</summary>
+                              <pre>{pretty(call.request_body)}</pre>
+                            </details>
+                          )}
+                          {call.error && <div className="ad-msg err">{call.error}</div>}
+                          <div className="ad-call-response">
+                            <div className="ad-call-resp-head">
+                              响应数据 · {csv ? 'CSV 表格' : (call.response !== null ? 'JSON' : '原文')}
+                            </div>
+                            {csv && csvRows.length > 0 ? (
+                              <div className="ad-sample-wrap">
+                                <table className="ad-sample-table">
+                                  <thead><tr>{csvRows[0].map((h, i) => <th key={i}>{h}</th>)}</tr></thead>
+                                  <tbody>{csvRows.slice(1).map((r, ri) => (
+                                    <tr key={ri}>{r.map((v, ci) => <td key={ci}><code>{v}</code></td>)}</tr>
+                                  ))}</tbody>
+                                </table>
+                                {csvRows.length >= 21 && <p className="ad-drawer-hint">表格仅预览前 20 行，完整内容可切换原文查看。</p>}
+                              </div>
+                            ) : (
+                              <UiJsonView value={call.response} text={pretty(call.response_text)} />
+                            )}
+                          </div>
+                        </article>
+                      )
+                    })}
+                  </div>
+                </section>
+              )}
+
               <section className="ad-drawer-sec">
                 <div className="ad-drawer-sec-head">
-                  <span className="ad-step">02</span>
+                  <span className="ad-step">03</span>
                   <h4>订单佣金明细</h4>
                   <span className="ad-drawer-sec-note">{drawerRecord} · 最多 10 条</span>
                 </div>
@@ -600,7 +695,7 @@ export default function AdvertiserApi() {
 
               <section className="ad-drawer-sec">
                 <div className="ad-drawer-sec-head">
-                  <span className="ad-step">03</span>
+                  <span className="ad-step">04</span>
                   <h4>响应结果</h4>
                   <span className="ad-drawer-sec-note">结构化 JSON · 可折叠 / 复制</span>
                 </div>

@@ -492,6 +492,11 @@ class ApiUnifiedFact(Base):
     # V4.156：报表溯源元数据（连接名 + 模板中文名），落库快照，属技术列非上游业务字段
     connection_name = Column(String(255), nullable=True, index=True)   # api_connection.name（用户填的广告主名称）
     template_name = Column(String(128), nullable=True)                 # 模板中文名（如 PartnerStack / Rakuten Advertising）
+    # V4.195：币种溯源元数据（不计入 20 业务字段）。金额列保留历史 *_usd 名称，
+    # 但真实币种由本字段标注；销售与佣金可不同币种，缺失按用户口径默认 USD。
+    currency_code = Column(String(8), nullable=True, index=True)       # 销售金额币种 ISO 4217
+    commission_currency_code = Column(String(8), nullable=True)        # 佣金金额币种 ISO 4217
+    currency_source = Column(String(128), nullable=True)               # 币种来源路径 / 模板默认值
     # ---- 20 个业务字段 ----
     commission_id = Column(String(64), nullable=True, index=True)      # 1 ID（复用，兼幂等键）
     advertiser_name = Column(String(255), nullable=True)               # 2 广告主名称
@@ -534,6 +539,7 @@ class ApiFactItem(Base):
     quantity = Column(Integer, nullable=True)
     unit_price_usd = Column(Numeric(18, 6), nullable=True)   # perItemSaleAmountUsd 精确值
     commission_usd = Column(Numeric(18, 6), nullable=True)
+    currency_code = Column(String(8), nullable=True)          # V4.195：商品金额真实币种
     ext_json = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
 

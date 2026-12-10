@@ -62,6 +62,9 @@ FIELD_LABEL_SEED = [
     # 不重排其他列（seed 对已存在行不更新，重排会造成新旧库顺序不一致）。
     ("connection_name",        "广告主",            None,  "text",     2, True,  None),
     ("template_name",          "模板",              None,  "text",     2, True,  None),
+    # V4.195：币种为溯源元数据，不计入 20 业务字段；金额列不再固定 USD。
+    ("currency_code",          "币种",              None,  "currency", 2, True,  None),
+    ("commission_currency_code", "佣金币种",        None,  "currency", 9, True,  None),
     ("order_id",               "订单号",            None,  "text",     3, True,  None),
     ("event_date",             "日期（事件日期）",  None,  "date",     4, True,  None),
     ("campaign_name",          "品牌名称",          None,  "text",     5, True,  None),
@@ -70,9 +73,9 @@ FIELD_LABEL_SEED = [
       "hold": "挂起", "pending": "待审核", "approved": "已通过",
       "declined": "已拒绝", "paid": "已支付"}),
     ("event_name",             "事件名称",          None,  "text",     7, True,  None),
-    ("sale_amount_usd",        "销售金额",          "USD", "decimal2", 8, True,  None),
-    ("commission_amount_usd",  "佣金金额",          "USD", "decimal2", 9, True,  None),
-    ("unit_price_usd",         "单价",              "USD", "decimal2", 10, True, None),
+    ("sale_amount_usd",        "销售金额",          None,  "decimal2", 8, True,  None),
+    ("commission_amount_usd",  "佣金金额",          None,  "decimal2", 9, True,  None),
+    ("unit_price_usd",         "单价",              None,  "decimal2", 10, True, None),
     ("validation_status",      "审核状态",          None,  "enum",     11, True,
      {"PENDING": "待审核", "ACCEPTED": "已接受", "DECLINED": "已拒绝", "AUTOMATED": "自动通过"}),
     ("is_void",                "合并后是否为取消单", None, "bool",     12, True,
@@ -92,8 +95,8 @@ FIELD_LABEL_SEED = [
 ]
 
 ORDER_LABEL_SEED = [
-    ("net_sale_usd",        "净销售金额",   "USD", "decimal2", 1, True, None),
-    ("net_commission_usd",  "净佣金金额",   "USD", "decimal2", 2, True, None),
+    ("net_sale_usd",        "净销售金额（原币未换算）", None, "decimal2", 1, True, None),
+    ("net_commission_usd",  "净佣金金额（原币未换算）", None, "decimal2", 2, True, None),
     ("detail_count",        "佣金明细条数", None,  "int",      3, True, None),
     ("is_void",             "取消单",       None,  "bool",     4, True, {"0": "否", "1": "是"}),
     ("first_event_date",    "首次事件日期", None,  "date",     5, True, None),
@@ -571,6 +574,8 @@ IMPACT_DUAL_REPORT_FIELD_MAP_SEED = [
     ("status_detail",      "ext.status_detail",            "direct",       "状态明细原文"),
     ("Referral_Date",      "ext.referral_date",            "direct",       "点击 / 归因日期"),
     ("Locking_Date",       "ext.locking_date",             "direct",       "佣金锁定日期"),
+    ("original_currency",  "ext.original_currency",        "direct",       "订单级报表原币（缺失默认 USD）"),
+    ("original_currency_sale_amount", "ext.original_currency_sale_amount", "decimal", "原币销售额"),
     # 商品级：产品子表（一条商品一行）
     ("items[].Sku",        "item.sku",                     "direct",       "商品 SKU"),
     ("items[].ItemName",   "item.item_name",               "direct",       "订单产品名称"),
@@ -814,6 +819,76 @@ def _migrate_v4175_1(conn) -> str:
     return "渲染等待起点列已就绪：provider_submitted_at（旧任务不回填创建时间）"
 
 
+def _migrate_v4195_1(conn) -> str:
+    """V4.195.1：币种元数据字段、展示标签与历史数据回填。
+
+    用户确认「上游未提供币种默认 USD」，因此历史行也按同一口径补齐；
+    销售与佣金分别落列，能表达 Awin / PartnerStack 的不同币种。
+    """
+    cols = {c["name"] for c in inspect(conn).get_columns("api_unified_fact")}
+    required = {"currency_code", "commission_currency_code", "currency_source"}
+    if not required.issubset(cols):
+        raise RuntimeError("api_unified_fact 缺少 V4.195 币种字段，ensure_schema 未生效")
+    added = _seed_field_labels(conn)
+    # 老库 seed 里的「USD」单位不能继续展示：金额真实币种按行读取。
+    for scope, keys in (
+        ("fact", ("sale_amount_usd", "commission_amount_usd", "unit_price_usd")),
+        ("order_final", ("net_sale_usd", "net_commission_usd")),
+    ):
+        for key in keys:
+            conn.execute(text("""UPDATE api_field_label SET unit=NULL, updated_at=CURRENT_TIMESTAMP
+                                 WHERE scope=:s AND column_key=:k"""),
+                         {"s": scope, "k": key})
+
+    def _code(value) -> str:
+        import advertiser_protocol
+        code, _ = advertiser_protocol._currency_code(value, "USD")
+        return code
+
+    def _pick(data: dict, *keys: str) -> str:
+        for key in keys:
+            if data.get(key) not in (None, ""):
+                return _code(data[key])
+        return "USD"
+
+    rows = conn.execute(text("""SELECT f.id, f.template_id, x.data_json
+                                FROM api_unified_fact f
+                                LEFT JOIN api_fact_ext x ON x.fact_id=f.id""")).all()
+    filled = 0
+    for row in rows:
+        try:
+            data = json.loads(row[2] or "{}") if isinstance(row[2], str) else (row[2] or {})
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        template = str(row[1] or "")
+        if template == "awin_publisher_transactions":
+            sale = _pick(data, "sale_currency")
+            comm = _pick(data, "commission_currency")
+        elif template == "partnerstack":
+            sale = "USD"
+            comm = _pick(data, "reward_currency", "transaction_currency")
+        elif template == "rakuten_advertising":
+            sale = comm = _pick(data, "currency")
+        elif template == "impact_agency":
+            sale = comm = _pick(data, "original_currency")
+        else:
+            sale = comm = "USD"
+        source = "migration:ext" if sale != "USD" or comm != "USD" else "migration:default:USD"
+        conn.execute(text("""UPDATE api_unified_fact
+                             SET currency_code=:s, commission_currency_code=:c,
+                                 currency_source=:src, updated_at=CURRENT_TIMESTAMP
+                             WHERE id=:id"""),
+                     {"s": sale, "c": comm, "src": source, "id": row[0]})
+        filled += 1
+    conn.execute(text("""UPDATE api_fact_item
+                         SET currency_code=(SELECT f.currency_code FROM api_unified_fact f
+                                            WHERE f.id=api_fact_item.fact_id)
+                         WHERE currency_code IS NULL OR currency_code=''"""))
+    return f"币种字段就绪；新增标签 {added} 行；回填事实 {filled} 行（缺失默认 USD）"
+
+
 MIGRATIONS = [
     ("V4.127.1", "advertiser_unified_schema", _migrate_v4127_1),
     ("V4.128.1", "advertiser_test_detail", _migrate_v4128_1),
@@ -833,6 +908,7 @@ MIGRATIONS = [
     ("V4.192.1", "advertiser_impact_agency_template", _migrate_v4192_1),
     ("V4.192.2", "advertiser_impact_campaign_case", _migrate_v4192_2),
     ("V4.193.1", "advertiser_impact_dual_report", _migrate_v4193_1),
+    ("V4.195.1", "advertiser_currency_metadata", _migrate_v4195_1),
 ]
 
 
@@ -984,6 +1060,8 @@ def verify_schema() -> dict:
                 "id", "source_record_id", "external_id", "template_id", "connection_id",
                 "run_id", "original", "original_action_id", "created_at", "updated_at",
                 "connection_name", "template_name", "event_at_utc",
+                # V4.195：币种溯源元数据，不计入 20 业务字段
+                "currency_code", "commission_currency_code", "currency_source",
             }
         ]),
         "label_count": len(set(labels)),

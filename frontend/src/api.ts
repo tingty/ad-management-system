@@ -1560,6 +1560,24 @@ export interface ApiConnection {
   config_updated_at: string | null
   last_sync_at: string | null
 }
+export interface ApiTestCall {
+  step: number
+  label: string
+  kind: string
+  method: string
+  url: string
+  params: Record<string, unknown>
+  headers: Record<string, unknown>
+  request_body: unknown
+  http_code: number
+  status: string
+  duration_ms: number
+  record_count: number
+  response: unknown
+  response_text: string
+  error: string
+}
+
 export interface ApiTestResult {
   ok: boolean
   error: string
@@ -1583,6 +1601,11 @@ export interface ApiTestResult {
   window_since: string
   window_before: string
   hint: string
+  // V4.195：所有真实接口调用的脱敏快照；单接口模板也返回一条。
+  request_calls: ApiTestCall[]
+  mode?: string
+  notes?: string[]
+  merge_stats?: Record<string, unknown>
 }
 
 // V4.132 / P1-B：拉取并幂等落库的执行结果
@@ -1745,8 +1768,11 @@ export interface ReportFilter {
   event_name?: string
   action_status?: string
   keyword?: string
+  // V4.195：按真实币种筛选，避免跨币种金额直接汇总。
+  currency_code?: string
 }
 export interface ReportKpi {
+  currency_code?: string
   net_sale_usd: number
   net_commission_usd: number
   order_count: number

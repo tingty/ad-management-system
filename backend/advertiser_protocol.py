@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -289,6 +290,60 @@ def external_id_of(record: dict, template_code: str) -> str:
     proto = protocol_of(template_code)
     value = _dig(record, str(proto.get("external_id_path") or "commissionId"))
     return str(value or "").strip()
+
+
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_ISO_CURRENCIES = {
+    "AED", "ARS", "AUD", "BDT", "BGN", "BRL", "CAD", "CHF", "CLP", "CNY", "COP",
+    "CZK", "DKK", "EGP", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "JPY",
+    "KRW", "MXN", "MYR", "NGN", "NOK", "NZD", "PEN", "PHP", "PKR", "PLN", "RON",
+    "RUB", "SAR", "SEK", "SGD", "THB", "TRY", "TWD", "UAH", "USD", "VND", "ZAR",
+}
+
+
+def _currency_code(value: Any, default: str = "USD") -> tuple[str, str]:
+    """归一为 ISO 4217 大写代码；缺失/非法按用户确认口径默认 USD。"""
+    text = str(value or "").strip().upper()
+    if _CURRENCY_RE.match(text) and text in _ISO_CURRENCIES:
+        return text, "api"
+    default = str(default or "USD").strip().upper()
+    return (default if default in _ISO_CURRENCIES else "USD"), "default"
+
+
+def currency_of(record: dict, template_code: str) -> tuple[str, str, str]:
+    """返回 (销售币种, 佣金币种, 来源说明)。
+
+    V4.195：模板 protocol.currency_fields 声明取值路径；同币种时来源只记一次。
+    用户确认「上游未提供默认 USD」，因此绝不猜测非标准字符串。
+    """
+    proto = protocol_of(template_code)
+    cfg = dict(proto.get("currency_fields") or {})
+    if not cfg:
+        return ("USD", "USD", "default:USD")
+
+    def pick(spec: Any, fallback: str = "USD") -> tuple[str, str]:
+        if isinstance(spec, str):
+            spec = {"path": spec}
+        spec = dict(spec or {})
+        default = str(spec.get("default") or fallback or "USD")
+        if spec.get("const"):
+            code, _ = _currency_code(spec["const"], default)
+            return code, "const:" + str(spec["const"])
+        paths = spec.get("paths") or ([spec["path"]] if spec.get("path") else [])
+        for path in paths:
+            value = _dig(record, str(path))
+            if value is not None and str(value).strip():
+                code, _ = _currency_code(value, default)
+                return code, f"path:{path}"
+        code, _ = _currency_code(None, default)
+        return code, "default:" + code
+
+    sale, sale_source = pick(cfg.get("sale"), "USD")
+    comm_spec = cfg.get("commission", cfg.get("sale"))
+    commission, comm_source = pick(comm_spec, sale)
+    source = sale_source if commission == sale and comm_source.startswith("default") else (
+        f"sale={sale_source};commission={comm_source}" if sale_source != comm_source else sale_source)
+    return sale, commission, source
 
 
 def request_display(*, method: str, url: str, params: dict) -> str:

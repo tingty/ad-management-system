@@ -79,6 +79,7 @@ class ExportBase(unittest.TestCase):
             advertiser_name=adv, campaign_name=brand, event_name=event,
             action_status=status, event_date=date.fromisoformat(day),
             sale_amount_usd=sale, commission_amount_usd=comm,
+            currency_code="USD", commission_currency_code="USD",
             click_date=click, is_void=0, original=True)
         self.db.add(f); self.db.flush()
         return f

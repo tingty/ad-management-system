@@ -4772,6 +4772,7 @@ async def api_advertiser_report_kpi(connection_id: Optional[int] = None,
                                     event_name: Optional[str] = None,
                                     action_status: Optional[str] = None,
                                     keyword: Optional[str] = None,
+                                    currency_code: Optional[str] = None,
                                     db: Session = Depends(get_db),
                                     user: User = Depends(require_roles(*ROLES))):
     """概览 KPI：读订单最终视图，净额 / 订单数 / 取消单，owner 隔离。
@@ -4783,13 +4784,15 @@ async def api_advertiser_report_kpi(connection_id: Optional[int] = None,
         db, user.id, connection_id=connection_id, date_from=date_from, date_to=date_to,
         date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
-        event_name=event_name, action_status=action_status, keyword=keyword)
+        event_name=event_name, action_status=action_status, keyword=keyword,
+        currency_code=currency_code)
 
 
 @router.get("/advertiser-data/reports/trend")
 async def api_advertiser_report_trend(connection_id: Optional[int] = None,
                                       date_from: Optional[str] = None, date_to: Optional[str] = None,
                                       date_to_exclusive: Optional[str] = None,
+                                      currency_code: Optional[str] = None,
                                       dimension: Optional[str] = None, dimension_value: Optional[str] = None,
                                       db: Session = Depends(get_db),
                                       user: User = Depends(require_roles(*ROLES))):
@@ -4798,6 +4801,7 @@ async def api_advertiser_report_trend(connection_id: Optional[int] = None,
     return advertiser_reports.trend(db, user.id, connection_id=connection_id,
                                     date_from=date_from, date_to=date_to,
                                     date_to_exclusive=date_to_exclusive,
+                                    currency_code=currency_code,
                                     dimension=dimension, dimension_value=dimension_value)
 
 
@@ -4806,6 +4810,7 @@ async def api_advertiser_report_rankings(dimension: str = advertiser_reports.DEF
                                          connection_id: Optional[int] = None,
                                          date_from: Optional[str] = None, date_to: Optional[str] = None,
                                          date_to_exclusive: Optional[str] = None,
+                                         currency_code: Optional[str] = None,
                                          limit: int = 20, db: Session = Depends(get_db),
                                          user: User = Depends(require_roles(*ROLES))):
     """维度排行：广告主 / 品牌 / 事件 / 订单状态的金额与订单数排行。"""
@@ -4813,7 +4818,7 @@ async def api_advertiser_report_rankings(dimension: str = advertiser_reports.DEF
     return advertiser_reports.rankings(db, user.id, dimension=dimension,
                                        connection_id=connection_id, date_from=date_from,
                                        date_to=date_to, date_to_exclusive=date_to_exclusive,
-                                       limit=limit)
+                                       currency_code=currency_code, limit=limit)
 
 
 @router.get("/advertiser-data/reports/details")
@@ -4825,6 +4830,7 @@ async def api_advertiser_report_details(connection_id: Optional[int] = None,
                                         event_name: Optional[str] = None,
                                         action_status: Optional[str] = None,
                                         keyword: Optional[str] = None,
+                                        currency_code: Optional[str] = None,
                                         page: int = 1, page_size: int = 20,
                                         db: Session = Depends(get_db),
                                         user: User = Depends(require_roles(*ROLES))):
@@ -4834,7 +4840,8 @@ async def api_advertiser_report_details(connection_id: Optional[int] = None,
         db, user.id, connection_id=connection_id, date_from=date_from, date_to=date_to,
         date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name, event_name=event_name,
-        action_status=action_status, keyword=keyword, page=page, page_size=page_size)
+        action_status=action_status, keyword=keyword, currency_code=currency_code,
+        page=page, page_size=page_size)
 
 
 @router.get("/advertiser-data/reports/drilldown/{fact_id}")
@@ -4854,6 +4861,7 @@ async def api_advertiser_report_export(connection_id: Optional[int] = None,
                                        event_name: Optional[str] = None,
                                        action_status: Optional[str] = None,
                                        keyword: Optional[str] = None,
+                                       currency_code: Optional[str] = None,
                                        db: Session = Depends(get_db),
                                        user: User = Depends(require_roles(*ROLES))):
     """V4.142：导出当前筛选下的全部佣金明细为 CSV（UTF-8 BOM，Excel 中文兼容）。
@@ -4866,7 +4874,8 @@ async def api_advertiser_report_export(connection_id: Optional[int] = None,
         db, user.id, connection_id=connection_id, date_from=date_from, date_to=date_to,
         date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
-        event_name=event_name, action_status=action_status, keyword=keyword)
+        event_name=event_name, action_status=action_status, keyword=keyword,
+        currency_code=currency_code)
     note_parts = ["佣金明细导出（当前筛选，UTC 存储按北京时间展示）"]
     if connection_id:
         note_parts.append(f"连接ID={connection_id}")
@@ -4874,6 +4883,8 @@ async def api_advertiser_report_export(connection_id: Optional[int] = None,
         note_parts.append(f"日期={date_from or '起始'} ~ {date_to or '结束'}")
     if keyword:
         note_parts.append(f"关键词={keyword.strip()[:64]}")
+    if currency_code:
+        note_parts.append(f"币种={currency_code.strip().upper()}")
     for label, val in (("广告主", advertiser_name), ("品牌", campaign_name),
                        ("事件", event_name), ("状态", action_status)):
         if val:

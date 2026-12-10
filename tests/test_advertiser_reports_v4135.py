@@ -102,7 +102,7 @@ class TestReportLabels(ReportBase):
             c["sort_no"] for c in labels["all"] if c["column_key"] == k)))
         sale = next(c for c in labels["all"] if c["column_key"] == "sale_amount_usd")
         self.assertEqual(sale["label"], "销售金额")
-        self.assertEqual(sale["unit"], "USD")
+        self.assertIsNone(sale["unit"])  # V4.195：币种按行读取，不再固定 USD
         self.assertEqual(sale["format"], "decimal2")
         status = next(c for c in labels["all"] if c["column_key"] == "action_status")
         self.assertEqual(status["format"], "enum")

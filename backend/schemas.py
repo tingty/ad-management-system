@@ -960,6 +960,25 @@ class ApiBackfillIn(BaseModel):
     days: Optional[int] = None
 
 
+class ApiCallOut(BaseModel):
+    """V4.195：一次真实上游 HTTP 调用的脱敏快照（测试抽屉逐条展示）。"""
+    step: int = 0
+    label: str = ""
+    kind: str = ""                      # credential / report / export / jobs / download / merge
+    method: str = "GET"
+    url: str = ""
+    params: dict = {}
+    headers: dict = {}
+    request_body: Any = None
+    http_code: int = 0
+    status: str = ""                    # success / failed / fallback / info
+    duration_ms: int = 0
+    record_count: int = 0
+    response: Optional[Any] = None
+    response_text: str = ""
+    error: str = ""
+
+
 class ApiTestOut(BaseModel):
     ok: bool
     error: str = ""
@@ -984,3 +1003,14 @@ class ApiTestOut(BaseModel):
     window_since: str = ""
     window_before: str = ""
     hint: str = ""
+    # V4.195：多接口链路明细；单接口模板也返回一条，兼容既有抽屉内容。
+    request_calls: List[ApiCallOut] = []
+    mode: str = ""
+    account_type: str = ""
+    report_id: str = ""
+    sku_report_id: str = ""
+    job_id: str = ""
+    credential_note: str = ""
+    notes: List[str] = []
+    merge_stats: dict = {}
+    product_coverage: float = 0.0

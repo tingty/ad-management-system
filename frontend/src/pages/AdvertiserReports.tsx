@@ -22,8 +22,18 @@ const EMPTY_KPI: ReportKpi = {
 /** V4.141：进入报表默认展示「本月」，首次加载即用该区间。 */
 const DEFAULT_RANGE: ReportRangeKey = 'thisMonth'
 
-/** 按后端 format + enum_map + unit 渲染单元格，前端不做任何字段语义判断 */
-function cell(v: unknown, col?: ReportColumn): string {
+/** V4.195：真实货币符号；未知币种直接展示 ISO 代码，不臆造符号。 */
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  USD: '$', CNY: '¥', JPY: '¥', EUR: '€', GBP: '£', CAD: 'C$', AUD: 'A$',
+  NZD: 'NZ$', CHF: 'CHF', SEK: 'kr', BRL: 'R$', MXN: 'MX$', INR: '₹', KRW: '₩', SGD: 'S$',
+}
+function currencySymbol(code: unknown): string {
+  const key = String(code || '').trim().toUpperCase()
+  return CURRENCY_SYMBOLS[key] || key
+}
+
+/** 按后端 format + enum_map + row currency 渲染单元格，前端不做字段语义判断 */
+function cell(v: unknown, col?: ReportColumn, currency?: unknown): string {
   if (v === null || v === undefined || v === '') return '—'
   const fmt = col?.format || 'text'
   const map = col?.enum_map || {}
@@ -32,9 +42,11 @@ function cell(v: unknown, col?: ReportColumn): string {
     const key = fmt === 'bool' ? (v === true || v === 1 || v === '1' ? '1' : '0') : String(v)
     if (map[key] !== undefined) return map[key]
   }
+  if (fmt === 'currency') return currencySymbol(v)
   if (fmt === 'decimal2') {
     const n = Number(v)
-    return (isNaN(n) ? String(v) : n.toFixed(2)) + unit
+    const suffix = currency ? currencySymbol(currency) : unit.trim()
+    return (isNaN(n) ? String(v) : n.toFixed(2)) + (suffix ? ' ' + suffix : '')
   }
   if (fmt === 'int') return String(v) + unit
   // V4.137：格式由后端 api_field_label 配置驱动，日期/时间一律按东八区展示。
@@ -66,6 +78,7 @@ export default function AdvertiserReports() {
   const [dateFrom, setDateFrom] = useState(initialWindow.fromDate)
   const [dateTo, setDateTo] = useState(initialWindow.toDate)
   const [keyword, setKeyword] = useState('')
+  const [currencyDraft, setCurrencyDraft] = useState('')
   const [dimension, setDimension] = useState('')
   const [dimensionValue, setDimensionValue] = useState('')
   const [page, setPage] = useState(1)
@@ -99,6 +112,7 @@ export default function AdvertiserReports() {
       date_to_exclusive: timeWindow.toExclusive || undefined,
       ...(dimension && dimensionValue ? { [dimension]: dimensionValue } : {}),
       keyword: keyword || undefined,
+      ...(currencyDraft ? { currency_code: currencyDraft.trim().toUpperCase() } : {}),
     })
     setPage(1)
   }
@@ -202,6 +216,8 @@ export default function AdvertiserReports() {
           onChange={(e) => { setDimensionValue(e.target.value) }} /></label>
         <label>关键词<input value={keyword} placeholder="订单号 / 佣金ID / 广告主"
           onChange={(e) => { setKeyword(e.target.value) }} /></label>
+        <label>币种<input value={currencyDraft} placeholder="如 USD / EUR，留空全部"
+          onChange={(e) => { setCurrencyDraft(e.target.value) }} /></label>
         {rangeKey === 'today' && <span className="ad-inline-hint">今日截至当前整点</span>}
         <button className="btn primary" onClick={commitQuery} disabled={loading}>查询</button>
         {loading && <span className="ad-inline-hint">加载中…</span>}
@@ -210,8 +226,8 @@ export default function AdvertiserReports() {
       {error && <div className="ad-msg ad-msg-error">报表加载失败：{error}</div>}
 
       <div className="ad-kpi-grid">
-        <div className="card ad-kpi"><span>{colBy('sale_amount_usd')?.label || '销售额'}（{colBy('sale_amount_usd')?.unit || 'USD'}）</span><b>{money(kpi.net_sale_usd)}</b></div>
-        <div className="card ad-kpi"><span>{colBy('commission_amount_usd')?.label || '佣金'}</span><b>{money(kpi.net_commission_usd)}</b></div>
+        <div className="card ad-kpi"><span>{colBy('sale_amount_usd')?.label || '销售额'}（{applied.currency_code ? currencySymbol(applied.currency_code) : '原币未换算'}）</span><b>{money(kpi.net_sale_usd)}</b></div>
+        <div className="card ad-kpi"><span>{colBy('commission_amount_usd')?.label || '佣金'}（{applied.currency_code ? currencySymbol(applied.currency_code) : '原币未换算'}）</span><b>{money(kpi.net_commission_usd)}</b></div>
         <div className="card ad-kpi"><span>订单数</span><b>{kpi.order_count}</b></div>
         <div className="card ad-kpi"><span>取消单</span><b>{kpi.void_count}</b></div>
         <div className="card ad-kpi"><span>平均客单价</span><b>{money(kpi.avg_order_value_usd)}</b></div>
@@ -243,7 +259,9 @@ export default function AdvertiserReports() {
                 <tr key={i} onClick={() => advertiserApi.reportDrilldown(Number(row.id))
                   .then(setDrill).catch((e) => setError(e?.message || '下钻失败'))}>
                   {details.columns.map((c) => (
-                    <td key={c.column_key}>{cell(row[c.column_key], c)}</td>
+                    <td key={c.column_key}>{cell(row[c.column_key], c,
+                      ['commission_amount_usd', 'item_commission'].includes(c.column_key)
+                        ? row.commission_currency_code : row.currency_code)}</td>
                   ))}
                   <td><button className="ad-link-btn">下钻</button></td>
                 </tr>

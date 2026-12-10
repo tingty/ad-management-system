@@ -2640,6 +2640,20 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
 .ad-url-bar code { flex: 1; min-width: 0; color: var(--text); font-size: 12px; line-height: 1.55;
   white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .ad-drawer-hint { margin: 8px 0 0; font-size: 11px; line-height: 1.5; color: var(--muted, #6b7280); }
+/* V4.195：多接口调用链路卡片 */
+.ad-call-list { display: flex; flex-direction: column; gap: 12px; }
+.ad-call-card { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card-2, rgba(0,0,0,.02)); }
+.ad-call-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 9px; }
+.ad-call-head b { font-size: 12.5px; color: var(--text); }
+.ad-call-no { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 22px;
+  border-radius: 6px; background: rgba(31, 78, 121, .12); color: var(--primary, #1f4e79);
+  font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.ad-call-head .ad-status { font-size: 11px; font-weight: 700; }
+.ad-call-meta { font-size: 10.5px; color: var(--muted, #6b7280); font-variant-numeric: tabular-nums; }
+.ad-call-response { margin-top: 10px; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: var(--card); }
+.ad-call-resp-head { padding: 8px 11px; font-size: 11px; font-weight: 600; color: var(--muted, #6b7280);
+  border-bottom: 1px solid var(--border); }
+.ad-call-response .ad-response { border: 0; border-radius: 0; max-height: 260px; }
 .ad-drawer-details { margin-top: 12px; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
 .ad-drawer-details summary { padding: 9px 12px; cursor: pointer; font-size: 12px; font-weight: 600;
   color: var(--text); background: var(--card-2, rgba(0,0,0,.02)); }

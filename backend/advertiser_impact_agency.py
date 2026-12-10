@@ -27,6 +27,7 @@ import asyncio
 import csv
 import io
 import json
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
@@ -35,6 +36,7 @@ import httpx
 
 import advertiser_api
 import advertiser_protocol
+from advertiser_trace import CallTrace, elapsed_ms
 
 TEMPLATE_CODE = "impact_agency"  # 历史连接兼容锚点；接口仅走 Partner API
 PARTNER_ACCOUNT = "Mediapartners"
@@ -174,6 +176,8 @@ def _order_record(row: dict) -> dict:
         "status_detail": _first(row, "status_detail", "Notes"),
         "Referral_Date": _first(row, "Referral_Date", "ReferralDate"),
         "Locking_Date": _first(row, "Locking_Date", "LockingDate"),
+        "original_currency": _first(row, "original_currency", "Original_Currency"),
+        "original_currency_sale_amount": _first(row, "original_currency_sale_amount"),
         "event_at_utc": _utc_datetime(_first(row, "action_date", "Action_Date", "EventDate")),
     }
     return value
@@ -239,16 +243,21 @@ def _merge_reports(order_rows: list[dict], sku_rows: list[dict]) -> tuple[list[d
 async def _async_export(
     client: httpx.AsyncClient, *, base: str, sid: str, account: str,
     report_id: str, date_params: dict, notes: list[str],
-    poll_interval: float, max_polls: int,
+    poll_interval: float, max_polls: int, trace: CallTrace,
 ) -> Optional[dict]:
     """尝试一条路径的异步导出；不可用返回 None（原因写入 notes），不抛异常。"""
     export_url = f"{base}/{account}/{sid}/ReportExport/{report_id}"
     params = {"ResultFormat": CSV_FORMAT, **date_params}
+    started = time.monotonic()
     try:
         r = await client.get(export_url, params=params,
                              headers={"Accept": "application/json"})
+        trace.add_response(r, label=f"ReportExport / {report_id}", kind="export",
+                           started=started)
     except httpx.HTTPError as exc:
         notes.append(f"{account} ReportExport 网络失败：{type(exc).__name__}")
+        trace.add(label=f"ReportExport / {report_id}", kind="export", url=export_url,
+                  params=params, status="failed", error=str(exc), duration_ms=elapsed_ms(started))
         return None
     if r.status_code in (401, 403):
         notes.append(f"{account} ReportExport 无权限（HTTP {r.status_code}）")
@@ -271,11 +280,16 @@ async def _async_export(
         notes.append(f"{account} ReportExport 未返回有效 JobId")
         return None
     job_url = f"{base}/{account}/{sid}/Jobs/{job_id}"
-    for _ in range(max(1, max_polls)):
+    for poll in range(max(1, max_polls)):
+        started = time.monotonic()
         try:
             jr = await client.get(job_url, headers={"Accept": "application/json"})
+            trace.add_response(jr, label=f"Jobs 轮询 #{poll + 1} / {job_id[:8]}",
+                               kind="jobs", started=started)
         except httpx.HTTPError as exc:
             notes.append(f"{account} Jobs 轮询网络失败：{type(exc).__name__}")
+            trace.add(label=f"Jobs 轮询 #{poll + 1}", kind="jobs", url=job_url,
+                      status="failed", error=str(exc), duration_ms=elapsed_ms(started))
             return None
         if jr.status_code in (401, 403):
             notes.append(f"{account} Jobs 无权限（HTTP {jr.status_code}），"
@@ -291,12 +305,17 @@ async def _async_export(
                          f"{str((job or {}).get('StatusMessage') or '')[:160]}")
             return None
         if state in JOB_TERMINAL_OK:
+            started = time.monotonic()
             try:
                 dr = await client.get(
                     f"{job_url}/Download", params={"Mode": "Stream"},
                     headers={"Accept": "*/*"})
+                trace.add_response(dr, label=f"Job 下载 / {job_id[:8]}", kind="download",
+                                   started=started)
             except httpx.HTTPError as exc:
                 notes.append(f"{account} Job 下载网络失败：{type(exc).__name__}")
+                trace.add(label=f"Job 下载 / {job_id[:8]}", kind="download", url=job_url,
+                          status="failed", error=str(exc), duration_ms=elapsed_ms(started))
                 return None
             if dr.status_code >= 400:
                 notes.append(f"{account} Job 下载 HTTP {dr.status_code}")
@@ -320,6 +339,7 @@ async def _async_export(
 async def _sync_report(
     client: httpx.AsyncClient, *, base: str, sid: str, account: str,
     report_id: str, date_params: dict, notes: list[str], max_pages: int,
+    trace: CallTrace,
 ) -> Optional[dict]:
     """异步链路不可用时的同步回退：按 Page/PageSize 拉完整 Records。"""
     url = f"{base}/{account}/{sid}/Reports/{report_id}"
@@ -327,11 +347,18 @@ async def _sync_report(
     seen_pages = 0
     for page in range(1, max(1, max_pages) + 1):
         params = {**date_params, "PageSize": DEFAULT_PAGE_SIZE, "Page": page}
+        started = time.monotonic()
         try:
             r = await client.get(url, params=params,
                                  headers={"Accept": "application/json"})
+            rows, _, num_pages = _parse_json_records(_as_json(r))
+            trace.add_response(r, label=f"同步报表 / {report_id} / Page {page}",
+                               kind="report", started=started, record_count=len(rows))
         except httpx.HTTPError as exc:
             notes.append(f"{account} 同步报表网络失败：{type(exc).__name__}")
+            trace.add(label=f"同步报表 / {report_id} / Page {page}", kind="report",
+                      url=url, params=params, status="failed", error=str(exc),
+                      duration_ms=elapsed_ms(started))
             return None
         if r.status_code in (401, 403):
             notes.append(f"{account} 同步报表无权限（HTTP {r.status_code}）")
@@ -357,18 +384,18 @@ async def _sync_report(
 async def _fetch_report(client, *, base: str, sid: str, report_id: str,
                         date_params: dict, notes: list[str], label: str,
                         poll_interval: float, max_polls: int,
-                        max_pages: int) -> Optional[dict]:
+                        max_pages: int, trace: CallTrace) -> Optional[dict]:
     """一条报表：只走 Partner API，异步优先、Jobs 无权限时同步回退。"""
     result = await _async_export(
         client, base=base, sid=sid, account=PARTNER_ACCOUNT,
         report_id=report_id, date_params=date_params, notes=notes,
-        poll_interval=poll_interval, max_polls=max_polls)
+        poll_interval=poll_interval, max_polls=max_polls, trace=trace)
     if result:
         return result
     result = await _sync_report(
         client, base=base, sid=sid, account=PARTNER_ACCOUNT,
         report_id=report_id, date_params=date_params,
-        notes=notes, max_pages=max_pages)
+        notes=notes, max_pages=max_pages, trace=trace)
     if result:
         return result
     notes.append(f"{label} 在 Partner API 路径不可用")
@@ -380,8 +407,10 @@ async def fetch_window(*, template_code: str, endpoint: str, token: str,
                        timeout_sec: float = 20.0, full_records: bool = False,
                        poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
                        max_polls: int = DEFAULT_MAX_POLLS,
-                       max_pages: int = DEFAULT_MAX_PAGES) -> dict:
+                       max_pages: int = DEFAULT_MAX_PAGES,
+                       trace: Optional[CallTrace] = None) -> dict:
     """完整拉取一个窗口：订单级 + 商品级双报表，按 ActionId 合并后返回统一 envelope。"""
+    trace = trace or CallTrace()
     tpl = advertiser_api.template_by_code(template_code) or {}
     base = (endpoint or "").strip() or str(tpl.get("default_endpoint") or "").rstrip("/")
 
@@ -390,6 +419,7 @@ async def fetch_window(*, template_code: str, endpoint: str, token: str,
         kwargs.setdefault("window_before", before_event_date)
         kwargs.setdefault("record_object", tpl.get("record_object") or "Action")
         kwargs.setdefault("request_method", "GET")
+        kwargs.setdefault("request_calls", trace.to_list())
         return advertiser_api._test_envelope(**kwargs)
 
     if not base.startswith("https://"):
@@ -401,6 +431,7 @@ async def fetch_window(*, template_code: str, endpoint: str, token: str,
         return _env(ok=False, error=str(exc), count=0, http_code=0, url=base)
 
     secrets = [x for x in (token, sid, secret) if x]
+    trace.add_secrets(secrets)
     notes: list[str] = []
     date_params = _date_params(since_event_date, before_event_date)
     try:
@@ -410,14 +441,15 @@ async def fetch_window(*, template_code: str, endpoint: str, token: str,
             primary = await _fetch_report(
                 client, base=base, sid=sid, report_id=ORDER_REPORT_ID,
                 date_params=date_params, notes=notes, label="订单级报表",
-                poll_interval=poll_interval_sec, max_polls=max_polls, max_pages=max_pages)
+                poll_interval=poll_interval_sec, max_polls=max_polls, max_pages=max_pages,
+                trace=trace)
             sku = None
             if primary:
                 sku = await _fetch_report(
                     client, base=base, sid=sid, report_id=SKU_REPORT_ID,
                     date_params=date_params, notes=notes, label="商品级报表",
                     poll_interval=poll_interval_sec, max_polls=max_polls,
-                    max_pages=max_pages)
+                    max_pages=max_pages, trace=trace)
     except httpx.HTTPError as exc:
         return _env(ok=False, error="网络请求失败：" + advertiser_api._safe_error(str(exc)),
                     count=0, http_code=0, url=base)
@@ -448,6 +480,11 @@ async def fetch_window(*, template_code: str, endpoint: str, token: str,
                       f"{merge_stats['matched_sku_rows']} 行")
     else:
         mode_note += "；商品级报表不可用，产品名称/SKU 为空（不伪造）"
+    trace.add_info("双报表关联统计", {
+        "mode": primary["mode"], "order_report": primary["report_id"],
+        "sku_report": (sku or {}).get("report_id", ""),
+        "merge": merge_stats,
+    }, kind="merge")
     out = _env(
         ok=True, error="", count=len(records), http_code=200,
         url=display_url, payload={}, record_count=len(redacted),

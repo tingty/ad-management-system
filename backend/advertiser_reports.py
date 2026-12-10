@@ -173,7 +173,8 @@ def _order_where(ids: list[int], *, connection_id: Optional[int] = None,
                  date_to_exclusive: Optional[str] = None,
                  advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
                  event_name: Optional[str] = None, action_status: Optional[str] = None,
-                 keyword: Optional[str] = None, alias: str = "v") -> tuple[str, dict]:
+                 keyword: Optional[str] = None, currency_code: Optional[str] = None,
+                 alias: str = "v") -> tuple[str, dict]:
     """基于订单最终视图构造 WHERE；所有筛选按 owner 的 connection_id 收口。
 
     V4.140：维度与关键词筛选通过 EXISTS 回查事实表，使 KPI / 趋势 / 排行
@@ -221,6 +222,12 @@ def _order_where(ids: list[int], *, connection_id: Optional[int] = None,
             f"EXISTS (SELECT 1 FROM api_unified_fact d "
             f"WHERE d.template_id={alias}.template_id AND d.connection_id={alias}.connection_id "
             f"AND d.order_id={alias}.order_id AND " + " AND ".join(dim_clauses) + ")")
+    if currency_code:
+        clauses.append(
+            f"EXISTS (SELECT 1 FROM api_unified_fact c "
+            f"WHERE c.template_id={alias}.template_id AND c.connection_id={alias}.connection_id "
+            f"AND c.order_id={alias}.order_id AND c.currency_code=:currency_code)")
+        params["currency_code"] = str(currency_code).strip().upper()
     return " AND ".join(clauses), params
 
 
@@ -229,14 +236,15 @@ def kpi(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
         date_to_exclusive: Optional[str] = None,
         advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
         event_name: Optional[str] = None, action_status: Optional[str] = None,
-        keyword: Optional[str] = None) -> dict:
+        keyword: Optional[str] = None, currency_code: Optional[str] = None) -> dict:
     """概览 KPI：全部读订单最终视图 v_api_order_final（净额 + 取消单标记）。"""
     ids = _owned_ids(db, owner_id)
     where, params = _order_where(
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
         date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
-        event_name=event_name, action_status=action_status, keyword=keyword)
+        event_name=event_name, action_status=action_status, keyword=keyword,
+        currency_code=currency_code)
     sql = text(f"""SELECT
             COALESCE(SUM(v.net_sale_usd), 0)       AS net_sale_usd,
             COALESCE(SUM(v.net_commission_usd), 0) AS net_commission_usd,
@@ -259,13 +267,14 @@ def kpi(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
         # 平均客单价 = 净销售额 / 有效订单数；无有效订单时为 0，不产生除零
         "avg_order_value_usd": round(net_sale / effective, 2) if effective > 0 else 0.0,
         "source_view": "v_api_order_final",
+        "currency_code": str(currency_code or "").strip().upper(),
         "unavailable_metrics": list(UNAVAILABLE_METRICS),
     }
 
 
 def trend(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
           date_from: Optional[str] = None, date_to: Optional[str] = None,
-          date_to_exclusive: Optional[str] = None,
+          date_to_exclusive: Optional[str] = None, currency_code: Optional[str] = None,
           dimension: Optional[str] = None, dimension_value: Optional[str] = None) -> dict:
     """按事件日期的销售 / 佣金趋势（订单最终口径），可叠加维度筛选。
 
@@ -275,7 +284,7 @@ def trend(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
     ids = _owned_ids(db, owner_id)
     where, params = _order_where(
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
-        date_to_exclusive=date_to_exclusive)
+        date_to_exclusive=date_to_exclusive, currency_code=currency_code)
     extra = ""
     if dimension in DIMENSIONS and dimension_value:
         extra = (f" AND EXISTS (SELECT 1 FROM api_unified_fact d "
@@ -312,7 +321,7 @@ def trend(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
 def rankings(db: Session, owner_id: int, *, dimension: str = DEFAULT_DIMENSION,
              connection_id: Optional[int] = None, date_from: Optional[str] = None,
              date_to: Optional[str] = None, date_to_exclusive: Optional[str] = None,
-             limit: int = 20) -> dict:
+             currency_code: Optional[str] = None, limit: int = 20) -> dict:
     """维度排行：广告主 / 品牌 / 事件 / 订单状态的金额与订单数排行。
 
     维度值在事实表上；为避免重复计算修正单，先按 (模板,连接,订单) 取一条维度代表值
@@ -323,7 +332,7 @@ def rankings(db: Session, owner_id: int, *, dimension: str = DEFAULT_DIMENSION,
     ids = _owned_ids(db, owner_id)
     where, params = _order_where(
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
-        date_to_exclusive=date_to_exclusive)
+        date_to_exclusive=date_to_exclusive, currency_code=currency_code)
     params["lim"] = max(1, min(int(limit or 20), 100))
     # 维度代表值：每个订单取一个，避免原始单+修正单两行导致排行金额翻倍
     sql = text(f"""SELECT d.{dimension} AS name,
@@ -415,7 +424,7 @@ def _detail_where(ids: list[int], *, connection_id: Optional[int] = None,
                   date_to_exclusive: Optional[str] = None,
                   advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
                   event_name: Optional[str] = None, action_status: Optional[str] = None,
-                  keyword: Optional[str] = None) -> tuple[str, dict]:
+                  keyword: Optional[str] = None, currency_code: Optional[str] = None) -> tuple[str, dict]:
     """明细筛选唯一来源：列表 details 与导出 export_rows 共用，保证口径一致。
 
     V4.142：抽出后导出与页面筛选完全同源，避免两处各自拼 WHERE 造成"导出结果
@@ -450,6 +459,9 @@ def _detail_where(ids: list[int], *, connection_id: Optional[int] = None,
     if keyword:
         clauses.append("(f.order_id LIKE :kw OR f.commission_id LIKE :kw OR f.advertiser_name LIKE :kw)")
         params["kw"] = f"%{keyword.strip()[:64]}%"
+    if currency_code:
+        clauses.append("f.currency_code = :currency_code")
+        params["currency_code"] = str(currency_code).strip().upper()
     return " AND ".join(clauses), params
 
 
@@ -458,14 +470,16 @@ def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
             date_to_exclusive: Optional[str] = None,
             advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
             event_name: Optional[str] = None, action_status: Optional[str] = None,
-            keyword: Optional[str] = None, page: int = 1, page_size: int = 20) -> dict:
+            keyword: Optional[str] = None, currency_code: Optional[str] = None,
+            page: int = 1, page_size: int = 20) -> dict:
     """佣金明细列表（明细粒度）：行数据 + 动态表头配置 + 分页。"""
     ids = _owned_ids(db, owner_id)
     where, params = _detail_where(
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
         date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
-        event_name=event_name, action_status=action_status, keyword=keyword)
+        event_name=event_name, action_status=action_status, keyword=keyword,
+        currency_code=currency_code)
 
     page = max(1, int(page or 1))
     page_size = max(1, min(int(page_size or 20), 100))
@@ -605,8 +619,21 @@ def _beijing_cell(value: Any, fmt: str) -> str:
     return raw
 
 
-def _csv_value(value: Any, col: dict) -> str:
-    """按 api_field_label 的 format / enum_map / unit 格式化单元格，与页面 cell() 一致。"""
+CURRENCY_SYMBOLS = {
+    "USD": "$", "CNY": "¥", "JPY": "¥", "EUR": "€", "GBP": "£",
+    "CAD": "C$", "AUD": "A$", "NZD": "NZ$", "CHF": "CHF", "SEK": "kr",
+    "BRL": "R$", "MXN": "MX$", "INR": "₹", "KRW": "₩", "SGD": "S$",
+}
+
+
+def currency_symbol(code: Any) -> str:
+    """真实货币符号；未知币种直接显示 ISO 代码，绝不臆造符号。"""
+    text = str(code or "").strip().upper()
+    return CURRENCY_SYMBOLS.get(text, text)
+
+
+def _csv_value(value: Any, col: dict, currency: Any = "") -> str:
+    """按 api_field_label 的 format / enum_map 格式化；金额按行追加真实币种。"""
     fmt = col.get("format") or "text"
     enum_map = col.get("enum_map") or {}
     unit = col.get("unit") or ""
@@ -623,7 +650,8 @@ def _csv_value(value: Any, col: dict) -> str:
             text = f"{float(value):.2f}"
         except (TypeError, ValueError):
             text = str(value)
-        return text + (" " + unit if unit else "")
+        suffix = str(currency or "").strip().upper() or unit
+        return text + (" " + suffix if suffix else "")
     if fmt == "int":
         return str(value) + (" " + unit if unit else "")
     return str(value)
@@ -634,7 +662,7 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
                 date_to_exclusive: Optional[str] = None,
                 advertiser_name: Optional[str] = None, campaign_name: Optional[str] = None,
                 event_name: Optional[str] = None, action_status: Optional[str] = None,
-                keyword: Optional[str] = None) -> dict:
+                keyword: Optional[str] = None, currency_code: Optional[str] = None) -> dict:
     """导出当前筛选下的全部明细：配置驱动表头 + 格式化值行，owner 隔离。
 
     - 筛选条件与 details() 共用 _detail_where()，所见即所得；
@@ -646,7 +674,8 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
         date_to_exclusive=date_to_exclusive,
         advertiser_name=advertiser_name, campaign_name=campaign_name,
-        event_name=event_name, action_status=action_status, keyword=keyword)
+        event_name=event_name, action_status=action_status, keyword=keyword,
+        currency_code=currency_code)
     total = int(db.execute(
         text(f"SELECT COUNT(*) FROM api_unified_fact f WHERE {where}").bindparams(
             __import__("sqlalchemy").bindparam("ids", expanding=True)),
@@ -680,7 +709,9 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
                 value = r[key]
             if key == "event_date" and precise_day:
                 value = precise_day
-            cells.append(_csv_value(value, c))
+            row_currency = (r["commission_currency_code"] if key in (
+                "commission_amount_usd", "item_commission") else r["currency_code"])
+            cells.append(_csv_value(value, c, row_currency))
         data.append(cells)
     return {
         "header": header,

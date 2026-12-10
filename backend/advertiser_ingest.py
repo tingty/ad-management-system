@@ -24,6 +24,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 import advertiser_api
+import advertiser_protocol
 from migrations import CJ_TEMPLATE_ID
 from models import ApiConnection, ApiFactExt, ApiFactItem, ApiSourceRecord, ApiUnifiedFact
 
@@ -183,7 +184,8 @@ def _fact_values(record: dict, rows: Iterable[tuple[str, str, str]], *,
     return values
 
 
-def _item_rows(record: dict, rows: Iterable[tuple[str, str, str]]) -> list[dict]:
+def _item_rows(record: dict, rows: Iterable[tuple[str, str, str]],
+               currency_code: str = "USD") -> list[dict]:
     specs = [(src[len("items[]."):], tgt[len("item."):], transform)
              for src, tgt, transform in rows
              if src.startswith("items[].") and tgt.startswith("item.")]
@@ -191,8 +193,10 @@ def _item_rows(record: dict, rows: Iterable[tuple[str, str, str]]) -> list[dict]
     for item in (record.get("items") or []):
         if not isinstance(item, dict):
             continue
-        result.append({column: _convert(item.get(key), transform)
-                       for key, column, transform in specs})
+        row = {column: _convert(item.get(key), transform)
+               for key, column, transform in specs}
+        row["currency_code"] = currency_code
+        result.append(row)
     return result
 
 
@@ -313,7 +317,12 @@ def ingest_records(db: Session, *, records: list[dict], connection_id: int | Non
             continue
 
         values = _fact_values(record, rows, sale_source=sale_source)
+        sale_currency, commission_currency, currency_source = advertiser_protocol.currency_of(
+            record, template_id)
         values.update({
+            "currency_code": sale_currency,
+            "commission_currency_code": commission_currency,
+            "currency_source": currency_source,
             "source_record_id": source.id, "external_id": external_id,
             "template_id": template_id, "connection_id": connection_id, "run_id": run_id,
             "connection_name": conn_name, "template_name": tpl_name,
@@ -330,7 +339,7 @@ def ingest_records(db: Session, *, records: list[dict], connection_id: int | Non
             stats["updated"] += 1
         fact = db.query(ApiUnifiedFact).filter_by(
             template_id=template_id, external_id=external_id).first()
-        for item_values in _item_rows(record, rows):
+        for item_values in _item_rows(record, rows, sale_currency):
             db.add(ApiFactItem(fact_id=fact.id, **item_values))
         ext = _ext_data(record, rows)
         if ext:

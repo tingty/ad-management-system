@@ -25,7 +25,8 @@ import hmac
 import json
 import os
 import re
-from typing import Optional
+import time
+from typing import Any, Optional
 
 import httpx
 
@@ -116,6 +117,8 @@ PRESET_TEMPLATES: list[dict] = [
             "complete_path": "data.publisherCommissions.payloadComplete",
             "cursor_param": "sinceCommissionId",
             "external_id_path": "commissionId",
+            # V4.195：本模板取 *Usd 金额字段，真实展示币种固定 USD。
+            "currency_fields": {"sale": {"const": "USD"}, "commission": {"const": "USD"}},
         },
     },
     {
@@ -153,6 +156,10 @@ PRESET_TEMPLATES: list[dict] = [
             "complete_path": "",
             "date_params": {"since": "startDate", "before": "endDate"},
             "external_id_path": "id",
+            "currency_fields": {
+                "sale": {"path": "saleAmount.currency"},
+                "commission": {"path": "commissionAmount.currency"},
+            },
         },
     },
     {
@@ -197,6 +204,11 @@ PRESET_TEMPLATES: list[dict] = [
             "date_params": {"since": "min_created", "before": "max_created"},
             "date_value_format": "epoch_ms",
             "extra_params": {"limit": 250, "order_by": "-created_at"},
+            # 销售额取 amount_usd（USD），佣金取 Reward.currency 原币金额（分）。
+            "currency_fields": {
+                "sale": {"const": "USD"},
+                "commission": {"paths": ["currency", "transaction.currency"]},
+            },
         },
     },
     {
@@ -299,6 +311,7 @@ PRESET_TEMPLATES: list[dict] = [
                     },
                 ],
             },
+            "currency_fields": {"sale": {"path": "currency"}, "commission": {"path": "currency"}},
         },
     },
     {
@@ -347,6 +360,11 @@ PRESET_TEMPLATES: list[dict] = [
             "external_id_path": "action_id",
             "item_path": "items[]",
             "join_key": "ActionId",
+            # 订单级 Advanced Action Listing 的 original_currency；缺失默认 USD。
+            "currency_fields": {
+                "sale": {"path": "original_currency"},
+                "commission": {"path": "original_currency"},
+            },
         },
     },
 ]
@@ -514,7 +532,8 @@ def _expand_credential_template(value: Any, parts: dict) -> Any:
 
 
 async def resolve_credential(template_code: str, token: str, *,
-                             timeout_sec: float = 20.0) -> tuple[str, list[str], str, dict]:
+                             timeout_sec: float = 20.0,
+                             trace: Optional[Any] = None) -> tuple[str, list[str], str, dict]:
     """按模板声明处理凭据，返回 (实际请求 token, 需脱敏片段, 凭据说明, 业务请求头)。
 
     默认直接把输入当作 access token，历史渠道行为零变化。模板声明 credential 且
@@ -556,6 +575,8 @@ async def resolve_credential(template_code: str, token: str, *,
     parts = {name: piece.strip() for name, piece in zip(names, pieces)}
     if any(not value for value in parts.values()):
         raise ValueError("组合凭据含空字段：" + delimiter.join(names))
+    if trace is not None:
+        trace.add_secrets([raw] + list(parts.values()))
 
     endpoint = str(active.get("endpoint") or "")
     if not endpoint.startswith("https://"):
@@ -568,11 +589,22 @@ async def resolve_credential(template_code: str, token: str, *,
     body = {key: _expand_credential_template(value, parts)
             for key, value in dict(active.get("body") or {}).items()}
 
+    started = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=timeout_sec, follow_redirects=False) as c:
             r = await c.request(str(active.get("method") or "POST").upper(),
                                 endpoint, data=body, headers=headers)
+        if trace is not None:
+            trace.add_response(r, label="凭据交换 / access token", kind="credential",
+                               started=started,
+                               method=str(active.get("method") or "POST").upper(),
+                               request_body=body)
     except httpx.HTTPError as exc:
+        if trace is not None:
+            trace.add(label="凭据交换 / access token", kind="credential",
+                      method=str(active.get("method") or "POST").upper(), url=endpoint,
+                      request_body=body, headers=headers, status="failed",
+                      error=_safe_error(str(exc)), duration_ms=int((time.monotonic() - started) * 1000))
         raise RuntimeError("凭据交换网络失败：" + _safe_error(str(exc))) from exc
     if r.status_code >= 400:
         raise RuntimeError(f"凭据交换失败（HTTP {r.status_code}）："
@@ -587,6 +619,9 @@ async def resolve_credential(template_code: str, token: str, *,
     if not access:
         raise RuntimeError("凭据交换成功但未返回 " + token_path)
     secrets = [access] + [v for v in parts.values() if v]
+    if trace is not None:
+        trace.add_secrets(secrets)
+        trace.resanitize()
     request_headers = {
         str(key): _expand_credential_template(value, parts)
         for key, value in dict(active.get("request_headers") or {}).items()
@@ -626,6 +661,8 @@ def _test_envelope(*, ok: bool, error: str, count: int, http_code: int,
         "record_count": 0,
         "sample_records": [],
         "hint": "",
+        # V4.195：测试链路快照；单接口模板也返回一条，保持前端消费简单。
+        "request_calls": [],
     }
     result.update(extra)
     return result
@@ -644,7 +681,10 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
     """
     # V4.138 / P4：请求构造 / 响应解析全部下沉到协议层，业务代码不再写死某一家。
     import advertiser_protocol
+    from advertiser_trace import CallTrace
 
+    # V4.195：测试链路快照只在本次请求内存在，凭据先加入脱敏清单。
+    trace = CallTrace([token] if token else [])
     tpl = template_by_code(template_code)
     url = (endpoint or "").strip() or ((tpl or {}).get("default_endpoint") or "")
 
@@ -658,6 +698,7 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
         kwargs.setdefault("request_method",
                           ((tpl or {}).get("protocol") or {}).get("http_method")
                           or (tpl or {}).get("method") or "POST")
+        kwargs.setdefault("request_calls", trace.to_list())
         return _test_envelope(**kwargs)
 
     if not tpl:
@@ -674,12 +715,13 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
         return await advertiser_impact_agency.fetch_window(
             template_code=template_code, endpoint=endpoint, token=token,
             since_event_date=since_event_date, before_event_date=before_event_date,
-            timeout_sec=timeout_sec, full_records=full_records)
+            timeout_sec=timeout_sec, full_records=full_records, trace=trace)
 
     # V4.150：模板可按声明完成凭据交换；普通 Token 直接透传，既有渠道零变化。
     try:
         effective_token, secrets, credential_note, credential_headers = await resolve_credential(
-            template_code, token, timeout_sec=timeout_sec)
+            template_code, token, timeout_sec=timeout_sec, trace=trace)
+        trace.add_secrets(secrets)
     except Exception as exc:
         return _env(ok=False, error=_safe_error(str(exc)), count=0, http_code=0, url=url,
                     hint=("组合凭据格式或凭据交换失败；请检查 "
@@ -699,6 +741,7 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
     payload = req["json_body"] or {}
     display_url = _redact_text(advertiser_protocol.request_display(
         method=req["method"], url=url, params=req["params"]), effective_token, secrets)
+    started = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=timeout_sec, follow_redirects=False) as c:
             # V4.138：CJ(GraphQL POST) 保留 .post() 调用形态，兼容既有 mock 与契约；
@@ -709,8 +752,14 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
                 r = await c.request(
                     req["method"], url, json=req["json_body"],
                     params=req["params"] or None, headers=req["headers"])
+        trace.add_response(r, label="业务明细接口", kind="report", started=started,
+                           method=req["method"], request_body=payload)
     except httpx.HTTPError as e:
         text = _redact_text(str(e), effective_token, secrets)
+        trace.add(label="业务明细接口", kind="report", method=req["method"], url=url,
+                  params=req["params"], headers=req["headers"], request_body=payload,
+                  status="failed", error=_safe_error(text),
+                  duration_ms=int((time.monotonic() - started) * 1000))
         return _env(
             ok=False, error="网络请求失败：" + _safe_error(text), count=0,
             http_code=0, url=url, payload=payload, response_text=text)
