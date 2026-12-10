@@ -4,6 +4,7 @@
  * 字段名 / 顺序 / 单位 / 格式 / 枚举翻译读 api_field_label（后端 labels 接口），
  * 前端不硬编码任何业务字段中文名。口径只有佣金收入视角，不展示上游不存在的花费类指标。
  * V4.136：按反馈精简为「KPI + 明细 + 下钻」，顶部只留主标题，移除解释说明与两个图表子模块。
+ * V4.196：明细列表第一列新增每页从 1 开始的序号；左下角展示当前加载条数与总数。
  */
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -245,19 +246,21 @@ export default function AdvertiserReports() {
           <table className="ad-table">
             <thead>
               <tr>
+                <th className="ad-row-index">序号</th>
                 {details.columns.map((c) => <th key={c.column_key}>{c.label}{c.unit ? ` (${c.unit})` : ''}</th>)}
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
               {details.rows.length === 0 && (
-                <tr><td colSpan={details.columns.length + 1} className="ad-empty">
+                <tr><td colSpan={details.columns.length + 2} className="ad-empty">
                   暂无明细数据。报表只展示已落库的订单佣金明细；请到「API对接」对已保存的连接点「立即拉取明细」或「历史回填」完成落库后再查看。
                 </td></tr>
               )}
               {details.rows.map((row, i) => (
                 <tr key={i} onClick={() => advertiserApi.reportDrilldown(Number(row.id))
                   .then(setDrill).catch((e) => setError(e?.message || '下钻失败'))}>
+                  <td className="ad-row-index">{i + 1}</td>
                   {details.columns.map((c) => (
                     <td key={c.column_key}>{cell(row[c.column_key], c,
                       ['commission_amount_usd', 'item_commission'].includes(c.column_key)
@@ -269,13 +272,16 @@ export default function AdvertiserReports() {
             </tbody>
           </table>
         </div>
-        {details.total_pages > 1 && (
-          <div className="ad-pager">
-            <button className="ad-btn ad-btn-ghost" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</button>
-            <span>第 {page} / {details.total_pages} 页</span>
-            <button className="ad-btn ad-btn-ghost" disabled={page >= details.total_pages} onClick={() => setPage((p) => p + 1)}>下一页</button>
-          </div>
-        )}
+        <div className="ad-list-foot">
+          <span className="ad-list-count">当前加载 {details.rows.length} 条 / 共 {details.total} 条</span>
+          {details.total_pages > 1 && (
+            <div className="ad-pager">
+              <button className="ad-btn ad-btn-ghost" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</button>
+              <span>第 {page} / {details.total_pages} 页</span>
+              <button className="ad-btn ad-btn-ghost" disabled={page >= details.total_pages} onClick={() => setPage((p) => p + 1)}>下一页</button>
+            </div>
+          )}
+        </div>
       </div>
 
       {drill && <DrilldownDrawer data={drill} onClose={() => setDrill(null)} />}
