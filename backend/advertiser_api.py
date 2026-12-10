@@ -302,18 +302,18 @@ PRESET_TEMPLATES: list[dict] = [
         },
     },
     {
-        # V4.192：impact.com 单一模板（替换 V4.190 的 Partner 同步模板）。
+        # V4.194：impact.com 唯一模板，仅使用 Partner API Reference。
         # 官方资料：
-        #   - https://integrations.impact.com/agency-v3/reference/reportexport/report-export
-        #   - https://integrations.impact.com/impact-agency/reference/download-a-job-result
-        # 关键口径：ReportExport 排队 → Jobs 轮询 → Download(Stream) 是官方推荐链路；
-        # 优先 Agency（agency_action_listing），403 自动切 Partner（mp_action_listing_fast）。
-        # 实测存在「可排队但 Jobs 端点无权限」的账号，此时如实回退同步 /Reports，
-        # 不伪造异步成功。异步/同步都由 advertiser_impact_agency 统一承接。
+        #   - https://integrations.impact.com/partner-api-reference/reference/actions/actions
+        #   - https://integrations.impact.com/partner-api-reference/reference/reports/reports
+        # 关键口径：订单级 mp_action_listing_sku + 商品级 mp_action_sku_listing 双报表，
+        # 按 ActionId 关联；ReportExport → Jobs → Download(Stream) 优先，Jobs 无权限时
+        # 如实回退同步 /Reports，不请求任何 Agency API。
+        # code=impact_agency 仅作历史连接兼容锚点，不代表接口类型。
         "code": "impact_agency",
-        "name": "Impact Agency 报表",
+        "name": "Impact Partner 报表",
         "vendor": "impact.com",
-        "description": "读取 impact.com 双报表：Advanced Action Listing 逐笔转化归因 + Action SKU Listing 产品名称/SKU/数量/销售额/佣金，按 ActionId 关联；Agency 优先、Partner 自动适配，Jobs 无权限时回退同步报表。",
+        "description": "通过 impact.com Partner API Reference 读取双报表：Advanced Action Listing 逐笔转化归因 + Action SKU Listing 产品名称/SKU/数量/销售额/佣金，按 ActionId 关联；Jobs 无权限时回退同步报表。",
         "record_object": "Action",
         "record_object_desc": "impact.com action: one credited conversion with sale and commission amounts.",
         "method": "GET",
@@ -338,11 +338,10 @@ PRESET_TEMPLATES: list[dict] = [
         "status": "active",
         "protocol": {
             "style": "async_report", "http_method": "GET", "auth": "basic", "cid_in": "none",
-            "account_paths": ["Agencies", "Mediapartners"],
-            "report_ids": {"Agencies": "agency_action_listing",
-                           "Mediapartners": "mp_action_listing_sku"},
-            "sku_report_ids": {"Agencies": "agency_action_sku_listing",
-                               "Mediapartners": "mp_action_sku_listing"},
+            "api_scope": "partner_api_reference",
+            "account_path": "Mediapartners",
+            "report_id": "mp_action_listing_sku",
+            "sku_report_id": "mp_action_sku_listing",
             "date_params": {"since": "START_DATE", "before": "END_DATE"},
             "date_value_format": "date_only",
             "external_id_path": "action_id",

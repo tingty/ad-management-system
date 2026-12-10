@@ -2,6 +2,25 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.194 Impact 收敛为纯 Partner API：删除 Agency 请求链路
+**发布日期**：2026-12-10 11:44
+**变更类型**：优化 / 删除 / 修复
+**涉及模块**：广告主 API 模板、后端接口、Impact 双报表引擎、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：用户确认 Impact API 账号类型为 Partner API Reference，无需再请求 Agency API。排查发现 V4.193 模板仍保留 `Agencies` 账号路径、`agency_action_listing` / `agency_action_sku_listing` 报表映射与「Agent 优先、Partner 回退」文案，虽然真实凭据因 403 实际走 Partner，但运行代码仍具备 Agency 请求能力。本版从模板声明与报表引擎中删除全部 Agency 路径和报表 ID，只保留 `https://api.impact.com/Mediapartners/{SID}/...`；历史模板 code `impact_agency` 仅作连接兼容锚点，不再代表接口类型。
+**更新要点**
+- 【删除】`advertiser_impact_agency.py` 移除 `ACCOUNT_PATHS` 多账号循环、Agency 报表 ID 映射与 Agency 优先逻辑；订单级固定 `mp_action_listing_sku`、商品级固定 `mp_action_sku_listing`，两者只走 Partner ReportExport → Jobs → Download（CSV），Jobs 无权限回退 Partner 同步报表。
+- 【优化】模板显示名改为「Impact Partner 报表」，协议声明 `api_scope=partner_api_reference`、`account_path=Mediapartners`、`report_id` / `sku_report_id` 单值字段；不再声明 `account_paths` 或任何 Agency 报表 ID。
+- 【优化】接口返回 `credential_note` 明确「仅调用 Partner API Reference」；请求链接、提示文案与失败说明全部按 Partner 路径输出。
+- 【新增】专项测试新增运行时代码级断言：模板与报表引擎不得出现 `/Agencies/`、`"Agencies"`、`agency_action_listing`、`agency_action_sku_listing` 与「优先 Agency」；真实模拟请求断言所有 URL 均在 `Mediapartners` 路径下。
+- 【修复】V4.192/V4.193 旧专项测试里仍以 Agency 路径模拟异步全链路与回退，已改为 Partner 双报表场景，避免测试继续覆盖已删除接口。
+**本次优化与更改的功能 / 模块**
+- 【优化】Impact 新增连接与测试连接只使用 Partner API Reference；运营侧看到的模板名与协议说明与真实账号类型一致。
+- 【修复】不再对无权限的 Agency API 做无效探测，减少一次 403 往返，避免旧文案误导排查方向。
+**影响范围**
+- 只改 Impact 模板声明、报表引擎与相关专项测试；CJ/Awin/PartnerStack/Rakuten、字段映射、落库与报展示均不变。历史连接 template_code 仍为 `impact_agency`，无需重建；本版不触碰凭据、不写自动化、不触发付费动作。
+**验证**
+- 专项 15/15 通过，含运行时零 Agency 引用断言；真实凭据生产代码路径实测：6 次请求全部为 `https://api.impact.com/Mediapartners/{SID}/...`，Agency 请求数 0、异常域名 0，4 个订单与 6 条商品行全部关联成功，商品覆盖率 1.0。全量与前端 build、发版校验结果见发布记录。
+
 ## V4.193 Impact 双报表：产品名称、金额、佣金与推广归因逐笔落地
 **发布日期**：2026-12-09 14:36
 **变更类型**：新增 / 优化 / 修复

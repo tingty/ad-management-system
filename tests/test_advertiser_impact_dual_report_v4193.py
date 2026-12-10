@@ -104,10 +104,10 @@ class _FakeClient:
 class TestImpactDualReport(unittest.TestCase):
     def test_template_declares_both_reports(self):
         tpl = advertiser_api.template_by_code(IMPACT_AGENCY_TEMPLATE_ID)
-        self.assertEqual(tpl["protocol"]["report_ids"]["Mediapartners"],
-                         "mp_action_listing_sku")
-        self.assertEqual(tpl["protocol"]["sku_report_ids"]["Mediapartners"],
-                         "mp_action_sku_listing")
+        self.assertEqual(tpl["protocol"]["api_scope"], "partner_api_reference")
+        self.assertEqual(tpl["protocol"]["account_path"], "Mediapartners")
+        self.assertEqual(tpl["protocol"]["report_id"], "mp_action_listing_sku")
+        self.assertEqual(tpl["protocol"]["sku_report_id"], "mp_action_sku_listing")
         self.assertEqual(tpl["protocol"]["join_key"], "ActionId")
 
     def test_merge_produces_one_action_with_items_and_evidence(self):

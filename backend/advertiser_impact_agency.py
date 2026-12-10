@@ -1,21 +1,21 @@
 # -*- coding: utf-8 -*-
-"""V4.193 · Impact Agency 单一模板双报表引擎（自动适配）。
+"""V4.194 · Impact Partner 双报表引擎（仅 Partner API Reference）。
+
+只调用 `https://api.impact.com/Mediapartners/{SID}/...`，不请求 Agency API。
+模板 code `impact_agency` 仅作为历史连接兼容锚点保留，不代表接口类型。
 
 官方链路：
-  1. GET /{Agencies|Mediapartners}/{SID}/ReportExport/{ReportId} → QUEUED + QueuedUri；
-  2. GET /{...}/Jobs/{JobId} 轮询至 COMPLETED；
-  3. GET /{...}/Jobs/{JobId}/Download?Mode=Stream 拿 CSV/JSON 结果；
-  4. Jobs 无权限时回退同步 /Reports/{ReportId}（Page/PageSize）。
+  1. GET /Mediapartners/{SID}/ReportExport/{ReportId} → QUEUED + QueuedUri；
+  2. GET /Mediapartners/{SID}/Jobs/{JobId} 轮询至 COMPLETED；
+  3. GET /Mediapartners/{SID}/Jobs/{JobId}/Download?Mode=Stream 拿 CSV 结果；
+  4. Jobs 无权限时回退同步 /Mediapartners/{SID}/Reports/{ReportId}（Page/PageSize）。
 
-V4.193 改造（用户确认口径）：
-  - 订单级报表 Advanced Action Listing（Partner: mp_action_listing_sku）提供
-    Action_Id / Campaign / Action_Date / Status / Sale_Amount / Payout /
-    SubId1..3 / SharedId / Oid，作为「归因到本账号的推广转化」证据；
-  - 商品级报表 Action SKU Listing（Partner: mp_action_sku_listing）提供
-    ActionId / SKU / ItemName / Category / Quantity / SaleAmount / Earnings，
-    按 ActionId 关联到订单级记录；一条 Action 一行，商品进 items 子表；
-  - Oid 为空时以 ActionId 作为订单号，原始 Oid 保留到 ext，绝不伪造品牌订单号；
-  - Actions/Items 接口实测 403，本模块不依赖它；如未来开通权限可另行接入。
+双报表：
+  - 订单级 mp_action_listing_sku：ActionId / Campaign / Action_Date / Status /
+    Sale_Amount / Payout / SubId1..3 / SharedId / Oid，作为推广转化归因证据；
+  - 商品级 mp_action_sku_listing：ItemName / SKU / Quantity / SaleAmount /
+    Earnings，按 ActionId 关联；一条 Action 一行，商品进 items 子表；
+  - Oid 为空时以 ActionId 作为订单号，原始 Oid 保留到 ext，绝不伪造品牌订单号。
 
 契约：fetch_window() 返回与 advertiser_api.test_connection 完全相同的 envelope，
 调度层无需改动。所有 Account SID / Auth Token 只用于 HTTP Basic 与 URL path，
@@ -36,18 +36,10 @@ import httpx
 import advertiser_api
 import advertiser_protocol
 
-TEMPLATE_CODE = "impact_agency"
-ACCOUNT_PATHS = ("Agencies", "Mediapartners")
-# 订单级报表：Agency 沿用既有报表；Partner 切到含 SubId/SharedId 的 Advanced Action Listing。
-REPORT_IDS = {
-    "Agencies": "agency_action_listing",
-    "Mediapartners": "mp_action_listing_sku",
-}
-# 商品级报表：Partner 官方 API 实测可访问；Agency 同名报表不可用时如实跳过，不伪装有商品数据。
-SKU_REPORT_IDS = {
-    "Agencies": "agency_action_sku_listing",
-    "Mediapartners": "mp_action_sku_listing",
-}
+TEMPLATE_CODE = "impact_agency"  # 历史连接兼容锚点；接口仅走 Partner API
+PARTNER_ACCOUNT = "Mediapartners"
+ORDER_REPORT_ID = "mp_action_listing_sku"
+SKU_REPORT_ID = "mp_action_sku_listing"
 JOB_TERMINAL_OK = {"COMPLETED"}
 JOB_TERMINAL_BAD = {"FAILED", "ERROR", "CANCELLED", "CANCELED", "ABANDONED"}
 CSV_FORMAT = "CSV"
@@ -362,26 +354,24 @@ async def _sync_report(
     }
 
 
-async def _fetch_report(client, *, base: str, sid: str, report_ids: dict,
+async def _fetch_report(client, *, base: str, sid: str, report_id: str,
                         date_params: dict, notes: list[str], label: str,
                         poll_interval: float, max_polls: int,
                         max_pages: int) -> Optional[dict]:
-    """一条报表（订单级或商品级）：Agency 优先、Partner 回退，异步优先、同步兜底。"""
-    for account in ACCOUNT_PATHS:
-        result = await _async_export(
-            client, base=base, sid=sid, account=account,
-            report_id=report_ids[account], date_params=date_params, notes=notes,
-            poll_interval=poll_interval, max_polls=max_polls)
-        if result:
-            return result
-    for account in ACCOUNT_PATHS:
-        result = await _sync_report(
-            client, base=base, sid=sid, account=account,
-            report_id=report_ids[account], date_params=date_params,
-            notes=notes, max_pages=max_pages)
-        if result:
-            return result
-    notes.append(f"{label} 在 Agency / Partner 路径均不可用")
+    """一条报表：只走 Partner API，异步优先、Jobs 无权限时同步回退。"""
+    result = await _async_export(
+        client, base=base, sid=sid, account=PARTNER_ACCOUNT,
+        report_id=report_id, date_params=date_params, notes=notes,
+        poll_interval=poll_interval, max_polls=max_polls)
+    if result:
+        return result
+    result = await _sync_report(
+        client, base=base, sid=sid, account=PARTNER_ACCOUNT,
+        report_id=report_id, date_params=date_params,
+        notes=notes, max_pages=max_pages)
+    if result:
+        return result
+    notes.append(f"{label} 在 Partner API 路径不可用")
     return None
 
 
@@ -418,13 +408,13 @@ async def fetch_window(*, template_code: str, endpoint: str, token: str,
                 timeout=timeout_sec, follow_redirects=False,
                 auth=(sid, secret)) as client:
             primary = await _fetch_report(
-                client, base=base, sid=sid, report_ids=REPORT_IDS,
+                client, base=base, sid=sid, report_id=ORDER_REPORT_ID,
                 date_params=date_params, notes=notes, label="订单级报表",
                 poll_interval=poll_interval_sec, max_polls=max_polls, max_pages=max_pages)
             sku = None
             if primary:
                 sku = await _fetch_report(
-                    client, base=base, sid=sid, report_ids=SKU_REPORT_IDS,
+                    client, base=base, sid=sid, report_id=SKU_REPORT_ID,
                     date_params=date_params, notes=notes, label="商品级报表",
                     poll_interval=poll_interval_sec, max_polls=max_polls,
                     max_pages=max_pages)
@@ -474,7 +464,7 @@ async def fetch_window(*, template_code: str, endpoint: str, token: str,
         mode=primary["mode"], account_type=primary["account"],
         report_id=primary["report_id"], job_id=primary["job_id"],
         notes=[advertiser_api._redact_text(x, "", secrets) for x in notes[:8]],
-        credential_note="HTTP Basic：SID 作用户名、Auth Token 作密码；优先 Agency，403 自动切 Partner",
+        credential_note="HTTP Basic：SID 作用户名、Auth Token 作密码；仅调用 Partner API Reference",
         merge_stats=merge_stats,
         sku_report_id=(sku or {}).get("report_id", ""),
         product_coverage=merge_stats["product_coverage"],
