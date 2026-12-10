@@ -319,9 +319,9 @@ def ingest_records(db: Session, *, records: list[dict], connection_id: int | Non
         values = _fact_values(record, rows, sale_source=sale_source)
         sale_currency, commission_currency, currency_source = advertiser_protocol.currency_of(
             record, template_id)
+        # V4.197：按用户确认合并为单一行级币种；极少数销售/佣金币种不同的原值留扩展层。
         values.update({
             "currency_code": sale_currency,
-            "commission_currency_code": commission_currency,
             "currency_source": currency_source,
             "source_record_id": source.id, "external_id": external_id,
             "template_id": template_id, "connection_id": connection_id, "run_id": run_id,
@@ -342,6 +342,8 @@ def ingest_records(db: Session, *, records: list[dict], connection_id: int | Non
         for item_values in _item_rows(record, rows, sale_currency):
             db.add(ApiFactItem(fact_id=fact.id, **item_values))
         ext = _ext_data(record, rows)
+        if commission_currency and commission_currency != sale_currency:
+            ext["commission_currency_code"] = _json_safe(commission_currency)
         if ext:
             db.add(ApiFactExt(fact_id=fact.id, template_id=template_id, data_json=ext))
 

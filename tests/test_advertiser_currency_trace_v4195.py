@@ -100,7 +100,7 @@ class TestCurrencyIngest(unittest.TestCase):
         fact = self.db.query(ApiUnifiedFact).first()
         item = self.db.query(ApiFactItem).first()
         self.assertEqual(fact.currency_code, "USD")
-        self.assertEqual(fact.commission_currency_code, "USD")
+        self.assertFalse(hasattr(fact, "commission_currency_code"))  # V4.197：已物理合并
         self.assertEqual(fact.currency_source, "const:USD")
         self.assertEqual(item.currency_code, "USD")
 
@@ -114,9 +114,12 @@ class TestCurrencyIngest(unittest.TestCase):
         self.assertTrue(by_key["currency_code"]["visible"])
         self.assertIsNone(by_key["sale_amount_usd"]["unit"])
         self.assertEqual(advertiser_reports.currency_symbol("EUR"), "€")
+        self.assertEqual(advertiser_reports.currency_symbol("USD"), "💲")
         self.assertEqual(advertiser_reports.currency_symbol("XYZ"), "XYZ")
         self.assertEqual(advertiser_reports._csv_value(
-            "10.00", {"format": "decimal2"}, "EUR"), "10.00 EUR")
+            "USD", {"format": "currency"}), "USD")
+        self.assertEqual(advertiser_reports._csv_value(
+            "10.00", {"format": "decimal2"}, "EUR"), "10.00 €")
 
 
 class TestCallTrace(unittest.TestCase):

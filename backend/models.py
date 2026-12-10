@@ -493,9 +493,9 @@ class ApiUnifiedFact(Base):
     connection_name = Column(String(255), nullable=True, index=True)   # api_connection.name（用户填的广告主名称）
     template_name = Column(String(128), nullable=True)                 # 模板中文名（如 PartnerStack / Rakuten Advertising）
     # V4.195：币种溯源元数据（不计入 20 业务字段）。金额列保留历史 *_usd 名称，
-    # 但真实币种由本字段标注；销售与佣金可不同币种，缺失按用户口径默认 USD。
-    currency_code = Column(String(8), nullable=True, index=True)       # 销售金额币种 ISO 4217
-    commission_currency_code = Column(String(8), nullable=True)        # 佣金金额币种 ISO 4217
+    # V4.197：按用户确认合并为单一行级币种；销售/佣金极少数不同币种的原值留 api_fact_ext。
+    # 缺失按用户口径默认 USD，不换算。
+    currency_code = Column(String(8), nullable=True, index=True)       # 行级真实币种 ISO 4217
     currency_source = Column(String(128), nullable=True)               # 币种来源路径 / 模板默认值
     # ---- 20 个业务字段 ----
     commission_id = Column(String(64), nullable=True, index=True)      # 1 ID（复用，兼幂等键）

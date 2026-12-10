@@ -38,8 +38,8 @@ TECH_COLS = {
     "connection_name", "template_name",
     # V4.162：精确业务时刻（毫秒 epoch 渠道写入），技术列，不计入 20 业务字段
     "event_at_utc",
-    # V4.195：币种溯源元数据，技术列，不计入 20 业务字段
-    "currency_code", "commission_currency_code", "currency_source",
+    # V4.195 / V4.197：币种溯源元数据，技术列，不计入 20 业务字段
+    "currency_code", "currency_source",
 }
 BUSINESS_COLS = [
     "commission_id", "advertiser_name", "order_id", "event_date", "campaign_name",
@@ -128,19 +128,20 @@ class TestIdempotencyAndLegacy(_IsolatedDB):
         self.assertTrue(v["tables_ok"])
         self.assertTrue(v["view_ok"])
         self.assertEqual(v["business_fields"], 20)
-        self.assertEqual(v["label_count"], 24)   # V4.156 + V4.195：广告主/模板 + 销售/佣金币种
+        self.assertEqual(v["label_count"], 23)   # V4.156 + V4.197：广告主/模板 + 单一币种列
         self.assertIn("V4.127.1", v["versions"])
 
 
 class TestFieldLabels(_IsolatedDB):
     def test_twenty_fact_labels_and_six_order_labels(self):
         fact = self.q("SELECT column_key, label, visible, enum_map_json FROM api_field_label WHERE scope='fact'")
-        self.assertEqual(len(fact), 24)   # V4.156 + V4.195：新增广告主/模板与两个币种列
+        self.assertEqual(len(fact), 23)   # V4.156 + V4.197：新增广告主/模板与单一币种列
         labels = {r[0]: r[1] for r in fact}
         self.assertEqual(labels["campaign_name"], "品牌名称")     # ← advertiserName 口径
         self.assertEqual(labels["action_status"], "订单状态")
         self.assertEqual(labels["connection_name"], "广告主")
         self.assertEqual(labels["template_name"], "模板")
+        self.assertNotIn("commission_currency_code", labels)   # V4.197：已合并到 currency_code
         enum_map = json.loads([r[3] for r in fact if r[0] == "action_status"][0])
         self.assertIn("new", enum_map)
         self.assertNotIn("REVERSED", enum_map)
@@ -154,7 +155,7 @@ class TestFieldLabels(_IsolatedDB):
 
     def test_seed_does_not_duplicate_on_rerun(self):
         self.migrations.ensure_schema()
-        self.assertEqual(len(self.q("SELECT 1 FROM api_field_label WHERE scope='fact'")), 24)
+        self.assertEqual(len(self.q("SELECT 1 FROM api_field_label WHERE scope='fact'")), 23)
 
 
 class TestOrderView(_IsolatedDB):

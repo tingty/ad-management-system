@@ -5,6 +5,7 @@
  * 前端不硬编码任何业务字段中文名。口径只有佣金收入视角，不展示上游不存在的花费类指标。
  * V4.136：按反馈精简为「KPI + 明细 + 下钻」，顶部只留主标题，移除解释说明与两个图表子模块。
  * V4.196：明细列表第一列新增每页从 1 开始的序号；左下角展示当前加载条数与总数。
+ * V4.197：币种列合并为单一 ISO 简称；金额数字后使用真实币种符号。
  */
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -23,13 +24,16 @@ const EMPTY_KPI: ReportKpi = {
 /** V4.141：进入报表默认展示「本月」，首次加载即用该区间。 */
 const DEFAULT_RANGE: ReportRangeKey = 'thisMonth'
 
-/** V4.195：真实货币符号；未知币种直接展示 ISO 代码，不臆造符号。 */
+/** V4.195 / V4.197：币种列用 ISO 简称；金额数字后用真实符号。未知币种直接展示 ISO 代码。 */
 const CURRENCY_SYMBOLS: Record<string, string> = {
-  USD: '$', CNY: '¥', JPY: '¥', EUR: '€', GBP: '£', CAD: 'C$', AUD: 'A$',
+  USD: '💲', CNY: '¥', JPY: '¥', EUR: '€', GBP: '£', CAD: 'C$', AUD: 'A$',
   NZD: 'NZ$', CHF: 'CHF', SEK: 'kr', BRL: 'R$', MXN: 'MX$', INR: '₹', KRW: '₩', SGD: 'S$',
 }
+function currencyCode(code: unknown): string {
+  return String(code || '').trim().toUpperCase()
+}
 function currencySymbol(code: unknown): string {
-  const key = String(code || '').trim().toUpperCase()
+  const key = currencyCode(code)
   return CURRENCY_SYMBOLS[key] || key
 }
 
@@ -43,7 +47,7 @@ function cell(v: unknown, col?: ReportColumn, currency?: unknown): string {
     const key = fmt === 'bool' ? (v === true || v === 1 || v === '1' ? '1' : '0') : String(v)
     if (map[key] !== undefined) return map[key]
   }
-  if (fmt === 'currency') return currencySymbol(v)
+  if (fmt === 'currency') return currencyCode(v)
   if (fmt === 'decimal2') {
     const n = Number(v)
     const suffix = currency ? currencySymbol(currency) : unit.trim()
@@ -227,8 +231,8 @@ export default function AdvertiserReports() {
       {error && <div className="ad-msg ad-msg-error">报表加载失败：{error}</div>}
 
       <div className="ad-kpi-grid">
-        <div className="card ad-kpi"><span>{colBy('sale_amount_usd')?.label || '销售额'}（{applied.currency_code ? currencySymbol(applied.currency_code) : '原币未换算'}）</span><b>{money(kpi.net_sale_usd)}</b></div>
-        <div className="card ad-kpi"><span>{colBy('commission_amount_usd')?.label || '佣金'}（{applied.currency_code ? currencySymbol(applied.currency_code) : '原币未换算'}）</span><b>{money(kpi.net_commission_usd)}</b></div>
+        <div className="card ad-kpi"><span>{colBy('sale_amount_usd')?.label || '销售额'}（{applied.currency_code ? currencyCode(applied.currency_code) : '原币未换算'}）</span><b>{money(kpi.net_sale_usd)}{applied.currency_code ? ' ' + currencySymbol(applied.currency_code) : ''}</b></div>
+        <div className="card ad-kpi"><span>{colBy('commission_amount_usd')?.label || '佣金'}（{applied.currency_code ? currencyCode(applied.currency_code) : '原币未换算'}）</span><b>{money(kpi.net_commission_usd)}{applied.currency_code ? ' ' + currencySymbol(applied.currency_code) : ''}</b></div>
         <div className="card ad-kpi"><span>订单数</span><b>{kpi.order_count}</b></div>
         <div className="card ad-kpi"><span>取消单</span><b>{kpi.void_count}</b></div>
         <div className="card ad-kpi"><span>平均客单价</span><b>{money(kpi.avg_order_value_usd)}</b></div>
@@ -262,9 +266,7 @@ export default function AdvertiserReports() {
                   .then(setDrill).catch((e) => setError(e?.message || '下钻失败'))}>
                   <td className="ad-row-index">{i + 1}</td>
                   {details.columns.map((c) => (
-                    <td key={c.column_key}>{cell(row[c.column_key], c,
-                      ['commission_amount_usd', 'item_commission'].includes(c.column_key)
-                        ? row.commission_currency_code : row.currency_code)}</td>
+                    <td key={c.column_key}>{cell(row[c.column_key], c, row.currency_code)}</td>
                   ))}
                   <td><button className="ad-link-btn">下钻</button></td>
                 </tr>
@@ -315,7 +317,7 @@ function DrilldownDrawer({ data, onClose }: { data: ReportDrilldown; onClose: ()
                 <table className="ad-table ad-table-compact">
                   <tbody>
                     {(data.columns || []).map((c) => (
-                      <tr key={c.column_key}><th>{c.label}</th><td>{cell(fact[c.column_key], c)}</td></tr>
+                      <tr key={c.column_key}><th>{c.label}</th><td>{cell(fact[c.column_key], c, fact.currency_code)}</td></tr>
                     ))}
                   </tbody>
                 </table>
@@ -331,7 +333,8 @@ function DrilldownDrawer({ data, onClose }: { data: ReportDrilldown; onClose: ()
                     {(data.items || []).map((it, i) => (
                       <tr key={i}><td>{String(it.item_name ?? '—')}</td><td><code>{String(it.sku ?? '—')}</code></td>
                         <td>{String(it.quantity ?? '—')}</td>
-                        <td>{String(it.unit_price_usd ?? '—')}</td><td>{String(it.commission_usd ?? '—')}</td></tr>
+                        <td>{String(it.unit_price_usd ?? '—')}{fact.currency_code ? ' ' + currencySymbol(fact.currency_code) : ''}</td>
+                        <td>{String(it.commission_usd ?? '—')}{fact.currency_code ? ' ' + currencySymbol(fact.currency_code) : ''}</td></tr>
                     ))}
                   </tbody>
                 </table>

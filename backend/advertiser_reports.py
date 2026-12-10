@@ -620,20 +620,28 @@ def _beijing_cell(value: Any, fmt: str) -> str:
 
 
 CURRENCY_SYMBOLS = {
-    "USD": "$", "CNY": "¥", "JPY": "¥", "EUR": "€", "GBP": "£",
+    "USD": "💲", "CNY": "¥", "JPY": "¥", "EUR": "€", "GBP": "£",
     "CAD": "C$", "AUD": "A$", "NZD": "NZ$", "CHF": "CHF", "SEK": "kr",
     "BRL": "R$", "MXN": "MX$", "INR": "₹", "KRW": "₩", "SGD": "S$",
 }
 
 
+def currency_code(code: Any) -> str:
+    """币种列显示 ISO 简称，如 USD / EUR；不在这里显示符号。"""
+    return str(code or "").strip().upper()
+
+
 def currency_symbol(code: Any) -> str:
-    """真实货币符号；未知币种直接显示 ISO 代码，绝不臆造符号。"""
-    text = str(code or "").strip().upper()
+    """金额数字后的真实币种符号；未知币种显示 ISO 代码，绝不臆造符号。"""
+    text = currency_code(code)
     return CURRENCY_SYMBOLS.get(text, text)
 
 
 def _csv_value(value: Any, col: dict, currency: Any = "") -> str:
-    """按 api_field_label 的 format / enum_map 格式化；金额按行追加真实币种。"""
+    """按 api_field_label 的 format / enum_map 格式化。
+
+    V4.197：币种列只显示 ISO 简称；金额数字后追加真实币种符号。
+    """
     fmt = col.get("format") or "text"
     enum_map = col.get("enum_map") or {}
     unit = col.get("unit") or ""
@@ -643,6 +651,8 @@ def _csv_value(value: Any, col: dict, currency: Any = "") -> str:
         key = "1" if (fmt == "bool" and value in (True, 1, "1", "true")) else (
             "0" if fmt == "bool" else str(value))
         return str(enum_map.get(key, value))
+    if fmt == "currency":
+        return currency_code(value)
     if fmt == "datetime" or fmt == "date":
         return _beijing_cell(value, fmt)
     if fmt == "decimal2":
@@ -650,7 +660,7 @@ def _csv_value(value: Any, col: dict, currency: Any = "") -> str:
             text = f"{float(value):.2f}"
         except (TypeError, ValueError):
             text = str(value)
-        suffix = str(currency or "").strip().upper() or unit
+        suffix = currency_symbol(currency) if currency else unit
         return text + (" " + suffix if suffix else "")
     if fmt == "int":
         return str(value) + (" " + unit if unit else "")
@@ -709,9 +719,7 @@ def export_rows(db: Session, owner_id: int, *, connection_id: Optional[int] = No
                 value = r[key]
             if key == "event_date" and precise_day:
                 value = precise_day
-            row_currency = (r["commission_currency_code"] if key in (
-                "commission_amount_usd", "item_commission") else r["currency_code"])
-            cells.append(_csv_value(value, c, row_currency))
+            cells.append(_csv_value(value, c, r["currency_code"]))
         data.append(cells)
     return {
         "header": header,

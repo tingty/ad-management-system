@@ -79,7 +79,7 @@ class ExportBase(unittest.TestCase):
             advertiser_name=adv, campaign_name=brand, event_name=event,
             action_status=status, event_date=date.fromisoformat(day),
             sale_amount_usd=sale, commission_amount_usd=comm,
-            currency_code="USD", commission_currency_code="USD",
+            currency_code="USD",
             click_date=click, is_void=0, original=True)
         self.db.add(f); self.db.flush()
         return f
@@ -123,8 +123,8 @@ class TestReportExport(ExportBase):
         self.db.commit()
         exp = reports.export_rows(self.db, 1)
         row = dict(zip(exp["header"], exp["rows"][0]))
-        self.assertEqual(row["销售金额"], "86.30 USD")
-        self.assertEqual(row["佣金金额"], "8.63 USD")
+        self.assertEqual(row["销售金额"], "86.30 💲")
+        self.assertEqual(row["佣金金额"], "8.63 💲")
         self.assertEqual(row["订单状态"], "锁定")  # enum_map
         self.assertEqual(row["日期（事件日期）"], "2026-11-20")  # date 不套时区
         self.assertEqual(row["点击日期"], "2026-11-20 10:05")  # datetime +8h

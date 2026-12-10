@@ -63,8 +63,8 @@ FIELD_LABEL_SEED = [
     ("connection_name",        "广告主",            None,  "text",     2, True,  None),
     ("template_name",          "模板",              None,  "text",     2, True,  None),
     # V4.195：币种为溯源元数据，不计入 20 业务字段；金额列不再固定 USD。
+    # V4.197：佣金币种列已合并到 currency_code，不再单独展示。
     ("currency_code",          "币种",              None,  "currency", 2, True,  None),
-    ("commission_currency_code", "佣金币种",        None,  "currency", 9, True,  None),
     ("order_id",               "订单号",            None,  "text",     3, True,  None),
     ("event_date",             "日期（事件日期）",  None,  "date",     4, True,  None),
     ("campaign_name",          "品牌名称",          None,  "text",     5, True,  None),
@@ -822,13 +822,14 @@ def _migrate_v4175_1(conn) -> str:
 def _migrate_v4195_1(conn) -> str:
     """V4.195.1：币种元数据字段、展示标签与历史数据回填。
 
-    用户确认「上游未提供币种默认 USD」，因此历史行也按同一口径补齐；
-    销售与佣金分别落列，能表达 Awin / PartnerStack 的不同币种。
+    用户确认「上游未提供币种默认 USD」，因此历史行也按同一口径补齐。
+    V4.197 起佣金列已合并，本迁移对无 commission_currency_code 的新库保持幂等。
     """
     cols = {c["name"] for c in inspect(conn).get_columns("api_unified_fact")}
-    required = {"currency_code", "commission_currency_code", "currency_source"}
+    required = {"currency_code", "currency_source"}
     if not required.issubset(cols):
         raise RuntimeError("api_unified_fact 缺少 V4.195 币种字段，ensure_schema 未生效")
+    has_commission_col = "commission_currency_code" in cols
     added = _seed_field_labels(conn)
     # 老库 seed 里的「USD」单位不能继续展示：金额真实币种按行读取。
     for scope, keys in (
@@ -876,17 +877,90 @@ def _migrate_v4195_1(conn) -> str:
         else:
             sale = comm = "USD"
         source = "migration:ext" if sale != "USD" or comm != "USD" else "migration:default:USD"
-        conn.execute(text("""UPDATE api_unified_fact
-                             SET currency_code=:s, commission_currency_code=:c,
-                                 currency_source=:src, updated_at=CURRENT_TIMESTAMP
-                             WHERE id=:id"""),
-                     {"s": sale, "c": comm, "src": source, "id": row[0]})
+        if has_commission_col:
+            conn.execute(text("""UPDATE api_unified_fact
+                                 SET currency_code=:s, commission_currency_code=:c,
+                                     currency_source=:src, updated_at=CURRENT_TIMESTAMP
+                                 WHERE id=:id"""),
+                         {"s": sale, "c": comm, "src": source, "id": row[0]})
+        else:
+            conn.execute(text("""UPDATE api_unified_fact
+                                 SET currency_code=:s, currency_source=:src,
+                                     updated_at=CURRENT_TIMESTAMP
+                                 WHERE id=:id"""),
+                         {"s": sale, "src": source, "id": row[0]})
         filled += 1
     conn.execute(text("""UPDATE api_fact_item
                          SET currency_code=(SELECT f.currency_code FROM api_unified_fact f
                                             WHERE f.id=api_fact_item.fact_id)
                          WHERE currency_code IS NULL OR currency_code=''"""))
     return f"币种字段就绪；新增标签 {added} 行；回填事实 {filled} 行（缺失默认 USD）"
+
+
+def _migrate_v4197_1(conn) -> str:
+    """V4.197.1：合并币种字段，物理移除 commission_currency_code。
+
+    用户确认同一事实行销售/佣金基本同币种，报表只保留单一「币种」列（ISO 简称）。
+    极少数历史行若两者不同，先把原佣金币种写入 api_fact_ext.data_json 再删列，不丢审计信息。
+    """
+    cols = {c["name"] for c in inspect(conn).get_columns("api_unified_fact")}
+    if "currency_code" not in cols or "currency_source" not in cols:
+        raise RuntimeError("api_unified_fact 缺少 V4.197 合并所需币种字段")
+
+    import advertiser_protocol
+
+    def _code(value) -> str:
+        code, _ = advertiser_protocol._currency_code(value, "USD")
+        return code
+
+    archived = 0
+    if "commission_currency_code" in cols:
+        rows = conn.execute(text("""SELECT f.id, f.template_id, f.currency_code,
+                                           f.commission_currency_code, x.data_json
+                                    FROM api_unified_fact f
+                                    LEFT JOIN api_fact_ext x ON x.fact_id=f.id""")).all()
+        for row in rows:
+            sale = _code(row[2]) if row[2] not in (None, "") else _code(row[3])
+            comm = _code(row[3]) if row[3] not in (None, "") else sale
+            if comm != sale:
+                try:
+                    data = json.loads(row[4] or "{}") if isinstance(row[4], str) else (row[4] or {})
+                except Exception:
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+                data["commission_currency_code"] = comm
+                payload = json.dumps(data, ensure_ascii=False, sort_keys=True)
+                ext_id = conn.execute(
+                    text("SELECT id FROM api_fact_ext WHERE fact_id=:fid LIMIT 1"),
+                    {"fid": row[0]}).scalar()
+                if ext_id:
+                    conn.execute(text("UPDATE api_fact_ext SET data_json=:data WHERE id=:id"),
+                                 {"data": payload, "id": ext_id})
+                else:
+                    conn.execute(text("""INSERT INTO api_fact_ext(fact_id, template_id, data_json)
+                                         VALUES(:fid, :tpl, :data)"""),
+                                 {"fid": row[0], "tpl": row[1], "data": payload})
+                archived += 1
+            conn.execute(text("""UPDATE api_unified_fact
+                                 SET currency_code=:s,
+                                     currency_source=COALESCE(NULLIF(currency_source,''), 'migration:merge'),
+                                     updated_at=CURRENT_TIMESTAMP
+                                 WHERE id=:id"""),
+                         {"s": sale, "id": row[0]})
+        conn.execute(text("ALTER TABLE api_unified_fact DROP COLUMN commission_currency_code"))
+    else:
+        conn.execute(text("""UPDATE api_unified_fact SET currency_code='USD'
+                             WHERE currency_code IS NULL OR currency_code=''"""))
+
+    removed = conn.execute(text(
+        "DELETE FROM api_field_label WHERE column_key='commission_currency_code'")).rowcount
+    conn.execute(text("""UPDATE api_fact_item
+                         SET currency_code=(SELECT f.currency_code FROM api_unified_fact f
+                                            WHERE f.id=api_fact_item.fact_id)
+                         WHERE currency_code IS NULL OR currency_code=''"""))
+    return (f"币种合并完成；归档不同佣金币种 {archived} 行；"
+            f"删除展示标签 {removed} 行；物理列已移除")
 
 
 MIGRATIONS = [
@@ -909,6 +983,7 @@ MIGRATIONS = [
     ("V4.192.2", "advertiser_impact_campaign_case", _migrate_v4192_2),
     ("V4.193.1", "advertiser_impact_dual_report", _migrate_v4193_1),
     ("V4.195.1", "advertiser_currency_metadata", _migrate_v4195_1),
+    ("V4.197.1", "advertiser_currency_merge", _migrate_v4197_1),
 ]
 
 
@@ -1060,8 +1135,8 @@ def verify_schema() -> dict:
                 "id", "source_record_id", "external_id", "template_id", "connection_id",
                 "run_id", "original", "original_action_id", "created_at", "updated_at",
                 "connection_name", "template_name", "event_at_utc",
-                # V4.195：币种溯源元数据，不计入 20 业务字段
-                "currency_code", "commission_currency_code", "currency_source",
+                # V4.195 / V4.197：币种溯源元数据，不计入 20 业务字段
+                "currency_code", "currency_source",
             }
         ]),
         "label_count": len(set(labels)),
