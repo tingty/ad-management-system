@@ -2,6 +2,27 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.198 Rakuten Advertising 字段补齐：广告主名称补查与商品明细
+**发布日期**：2026-12-15 17:30
+**变更类型**：新增 / 优化 / 修复
+**涉及模块**：统一事实表、版本化迁移、落库映射、后端接口、广告主报表、前端与菜单、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：按用户反馈排查 Rakuten Advertising 模板拉取数据缺少广告主名称、产品名称等关键字段。查阅官方 Affiliate APIs（OpenAPI 3.0.1）确认 Events transactions 主接口本身不返回广告主名称（只有 MID），产品名称与 SKU 属广告主可选上报字段。本版新增协议驱动的 Records 补全层：按 MID 调官方 Advertisers v2 接口补真实名称（持久缓存、失败降级保留 MID、全链路脱敏），并把扁平流水组装成 items[] 让商品子表与报表商品摘要生效。官方文档与字段结论已沉淀到广告主 API 模板资料库。
+**更新要点**
+- 【新增】`backend/advertiser_enrich.py` 补全层：按模板协议声明的广告主名称补查（id_field/name_field/endpoint_path/name_path）用同一 token 反查详情接口；新增持久缓存表 `api_advertiser_name`（template_id + mid 唯一），命中不再请求，401/403/网络/解析失败一律降级保留 MID、不写缓存、不中断主链路。
+- 【新增】协议声明 `enrich_advertiser` 与 `flat_item`：仅 Rakuten 模板声明；其余 CJ/Awin/PartnerStack/Impact 行为零变化。`test_connection` 拿到 records 后统一走补全层，测试抽屉与调度拉取共用同一链路，补查请求自动纳入 V4.195 的脱敏接口链路展示。
+- 【修复】产品名称映射键名：由 `ext.product_name` 修正为 `ext.product_names`，命中报表商品摘要列（V4.193 既有「产品名称」列），报表明细与 CSV 导出可正常显示；同时新增 `items[].product_name → item.item_name` 让商品子表产品名称可见。
+- 【修复】扁平流水组装：`flat_item` 把 Rakuten 顶层 sku_number/quantity/sale_amount/commissions/product_name 组装成 items[]，`item.*` 字段映射才真正落库到 `api_fact_item`，商品 SKU/数量/单价/佣金进入下钻明细。
+- 【新增】迁移 `V4.198.1`：删除失效的 `advertiser_id→fact.advertiser_name` 与 `product_name→ext.product_name` 映射，写入新 seed；保留顶层 item.* 映射作覆盖度登记，新缓存表由 create_all 建立。历史已落库事实行不回填名称（补查需 token，在下次增量拉取逐条刷新），历史行仍显示 MID 属预期降级。
+- 【新增】`ApiTestOut.enrich_stats` 暴露缓存命中/补查成功/失败降级统计，便于排查；所有补查请求走 `CallTrace`，Authorization 固定脱敏，凭据不落库、不写日志、不进仓库。
+**本次优化与更改的功能 / 模块**
+- 【新增】广告主名称从数字 MID 变为真实名称，运营无需再对照 MID 反查广告主。
+- 【优化】产品名称、SKU、数量、单价、佣金进入商品子表与报表下钻，推广订单的商品维度可核对。
+- 【优化】补查失败不影响拉数与计佣，最差退回显示 MID，系统可靠性不下降。
+**影响范围**
+- 新增 1 张缓存表与 1 个补全模块，新增字段映射；广告主报表查询接口、20 个业务字段契约、KPI/导出/币种口径均不变。历史行名称不回填，需下次增量拉取刷新；回滚需移除 V4.198.1 迁移与补全层，缓存表可保留不影响既有链路。真实验证待用户提供 Rakuten 只读 token 后在当前会话完成，凭据不保存。
+**验证**
+- 专项 11/11 通过，覆盖协议声明、商品组装、补查+缓存命中+失败降级+脱敏 trace、字段映射迁移、报表商品摘要列与端到端落库；广告主相关 385/385 通过；前端 build 通过。全量回归 1304 项，2 failures / 1 error，均为已知环境基线（ffmpeg 缺失导致 2 项视频用例失败；全量共享库下 `scheduler_info` 缺 `system_state` 表报错，该用例单跑通过），无广告主相关失败。发版校验通过。
+
 ## V4.197 广告主报表单币种列与金额符号展示
 **发布日期**：2026-12-10 15:10
 **变更类型**：新增 / 优化 / 删除 / 修复

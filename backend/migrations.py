@@ -288,7 +288,9 @@ RAKUTEN_FIELD_MAP_SEED = [
     # ---- 幂等键与统一报表核心列 ----
     ("etransaction_id",           "source_record.external_id", "direct", "Rakuten 交易唯一 ID / 幂等键"),
     ("etransaction_id",           "fact.commission_id",        "direct", "交易 ID 作为佣金流水 ID"),
-    ("advertiser_id",             "fact.advertiser_name",      "direct", "广告主 MID（官方不返回名称，显示 MID）"),
+    # V4.198：广告主名称由补查层写入 advertiser_name（反查不到则回退 MID）；
+    # 旧的 advertiser_id → fact.advertiser_name 映射由迁移显式删除，避免顺序覆盖不确定。
+    ("advertiser_name",           "fact.advertiser_name",      "direct", "广告主名称（Advertisers v2 补查，失败回退 MID）"),
     ("advertiser_id",             "ext.advertiser_id",         "direct", "广告主 MID"),
     ("order_id",                  "fact.order_id",             "direct", "广告主订单号 / 合并键"),
     ("transaction_date",          "fact.event_date",           "rakuten_datetime", "下单时间（UTC）→ 事件日期"),
@@ -301,11 +303,20 @@ RAKUTEN_FIELD_MAP_SEED = [
     ("is_event",                  "ext.is_event",              "yn_bool", "是否为 Event（Y/N）"),
     ("__derived__is_void",        "fact.is_void",              "derived", "按订单净额归零判定取消单"),
     # ---- 商品与扩展层 ----
-    ("sku_number",                "item.sku",                  "direct", "商品 SKU（广告主未上报则为空）"),
-    ("quantity",                  "item.quantity",             "direct", "商品数量"),
-    ("sale_amount",               "item.unit_price_usd",       "decimal", "单条流水销售额；多件时需在原始层核对"),
-    ("commissions",               "item.commission_usd",       "decimal", "单条流水佣金"),
-    ("product_name",              "ext.product_name",          "direct", "商品名称（广告主可选上报）"),
+    # 顶层 item.* 映射是 coverage 登记用的死映射（_item_rows 只认 items[].xxx），
+    # V4.198 保留它们以免扁平流水报「未登记字段」；真正落库走下面的 items[] 映射。
+    ("sku_number",                "item.sku",                  "direct", "商品 SKU（coverage 登记；实际落库见 items[].sku_number）"),
+    ("quantity",                  "item.quantity",             "direct", "商品数量（coverage 登记）"),
+    ("sale_amount",               "item.unit_price_usd",       "decimal", "单条流水销售额（coverage 登记）"),
+    ("commissions",               "item.commission_usd",       "decimal", "单条流水佣金（coverage 登记）"),
+    # V4.198：flat_item 层把扁平流水组装成 items[]，下面 item.* 映射才真正生效。
+    ("items[].sku_number",        "item.sku",                  "direct", "商品 SKU（广告主未上报则为空）"),
+    ("items[].quantity",          "item.quantity",             "direct", "商品数量"),
+    ("items[].sale_amount",       "item.unit_price_usd",       "decimal", "单条流水销售额；多件时需在原始层核对"),
+    ("items[].commissions",       "item.commission_usd",       "decimal", "单条流水佣金"),
+    ("items[].product_name",      "item.item_name",            "direct", "商品名称（商品子表可见）"),
+    # V4.198：报表商品摘要列读 ext.product_names（复数），修正旧 ext.product_name 键名不匹配。
+    ("product_name",              "ext.product_names",         "direct", "商品名称（广告主可选上报，报表可见）"),
     ("offer_id",                  "ext.offer_id",              "direct", "产生佣金的 Offer ID"),
     # 实测响应是单数 commission_list_id（OpenAPI 文档示例写复数），以真实返回为准。
     ("commission_list_id",        "ext.commission_list_id",    "direct", "动态佣金规则清单 ID"),
@@ -963,6 +974,34 @@ def _migrate_v4197_1(conn) -> str:
             f"删除展示标签 {removed} 行；物理列已移除")
 
 
+def _migrate_v4198_1(conn) -> str:
+    """V4.198.1：Rakuten 广告主名称补查 + 产品名称/商品子表映射修正。
+
+    - 删除旧映射：advertiser_id→fact.advertiser_name（改由补查层写 advertiser_name）；
+      product_name→ext.product_name（键名与报表商品摘要列不匹配）。
+      顶层 sku_number/quantity/sale_amount/commissions→item.* 映射保留作 coverage 登记，
+      不删除，避免旧测试与已落库连接的覆盖度检查出现「未登记字段」告警。
+    - 写入新 seed（_seed_field_map 幂等，已存在不覆盖）。
+    - 新缓存表 api_advertiser_name 由 create_all 建立，本迁移不写 CREATE TABLE。
+    - 历史已落库事实行不回填（补查需 token，在下次增量拉取时逐条刷新）；
+      历史行仍显示 MID，属预期降级，不伪造名称。
+    """
+    stale = [
+        ("advertiser_id", "fact.advertiser_name"),
+        ("product_name", "ext.product_name"),
+    ]
+    removed = 0
+    for source, target in stale:
+        removed += conn.execute(
+            text("""DELETE FROM api_field_map
+                    WHERE template_id=:t AND source_path=:s AND target_field=:g"""),
+            {"t": RAKUTEN_TEMPLATE_ID, "s": source, "g": target},
+        ).rowcount
+    added = _seed_field_map(conn, RAKUTEN_TEMPLATE_ID, RAKUTEN_FIELD_MAP_SEED)
+    return (f"Rakuten 字段映射修正：删除失效映射 {removed} 行，"
+            f"新增/确认映射 {added} 行；广告主名称补查缓存表已就绪")
+
+
 MIGRATIONS = [
     ("V4.127.1", "advertiser_unified_schema", _migrate_v4127_1),
     ("V4.128.1", "advertiser_test_detail", _migrate_v4128_1),
@@ -984,6 +1023,7 @@ MIGRATIONS = [
     ("V4.193.1", "advertiser_impact_dual_report", _migrate_v4193_1),
     ("V4.195.1", "advertiser_currency_metadata", _migrate_v4195_1),
     ("V4.197.1", "advertiser_currency_merge", _migrate_v4197_1),
+    ("V4.198.1", "advertiser_rakuten_enrich", _migrate_v4198_1),
 ]
 
 

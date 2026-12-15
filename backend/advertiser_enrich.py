@@ -1,0 +1,201 @@
+# -*- coding: utf-8 -*-
+"""V4.198 · 广告主数据：Records 补全层（协议驱动）。
+
+职责（都由模板 protocol 声明，业务代码不写死某一家）：
+  enrich_advertiser：官方主接口只给广告主 ID（如 Rakuten Events 的 advertiser_id=MID），
+      没有名称。按声明用同一 token 反查详情接口（如 /v2/advertisers/{mid}）补名称，
+      写入 record 的 name_field 供 ingest 字段映射读取。
+      - 持久缓存：api_advertiser_name(template_id, mid) 唯一键；命中不再请求。
+      - 失败降级：401/403/网络/解析失败都保留原 MID，绝不写缓存、绝不中断主链路。
+      - 脱敏：每次补查走 CallTrace（Authorization 固定 ***），不落凭据到日志/库。
+  flat_item：官方扁平单条流水（sku_number/product_name/quantity 在顶层，无 items[]），
+      按声明组装成 items[] 让 item.* 字段映射生效，商品子表与报表商品摘要可见。
+
+边界：
+  - 本层只做「拿得到就补、拿不到就退」，不改变幂等键、金额、状态与计佣口径。
+  - 只在 test_connection / 调度拉取共用链路中调用一次，trace 自动纳入多接口展示。
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Optional
+
+import httpx
+from sqlalchemy.orm import Session
+
+import advertiser_api
+import advertiser_protocol
+from advertiser_trace import CallTrace
+from models import ApiAdvertiserName
+
+
+def _dig(obj: Any, path: str) -> Any:
+    if not path or not isinstance(obj, dict):
+        return None
+    cur: Any = obj
+    for part in path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+    return cur
+
+
+def _cached_names(db: Optional[Session], template_code: str,
+                  mids: list[str]) -> dict[str, str]:
+    """读持久缓存；无 db 时返回空（测试抽屉未落库路径也能补查，只是不缓存）。"""
+    if db is None or not mids:
+        return {}
+    try:
+        rows = db.query(ApiAdvertiserName).filter(
+            ApiAdvertiserName.template_id == template_code,
+            ApiAdvertiserName.mid.in_(mids)).all()
+        return {str(r.mid): str(r.name or "") for r in rows if r.name}
+    except Exception:
+        return {}
+
+
+def _save_name(db: Optional[Session], template_code: str, mid: str,
+               name: str, source: str = "api") -> None:
+    if db is None or not name:
+        return
+    try:
+        row = db.query(ApiAdvertiserName).filter_by(
+            template_id=template_code, mid=mid).first()
+        if row is None:
+            db.add(ApiAdvertiserName(template_id=template_code, mid=mid,
+                                     name=name, source=source))
+        else:
+            row.name = name
+            row.source = source
+        db.commit()
+    except Exception:
+        # 缓存写入失败不影响主链路；回滚避免脏事务污染后续落库。
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def _flat_items(record: dict) -> list[dict]:
+    """从 Rakuten 扁平流水组装单商品 items[]；保留原始 key 供 items[].xxx 映射读取。
+
+    注意：item 子对象必须保留上游原始字段名（sku_number/product_name/sale_amount/
+    commissions/quantity），因为字段映射 seed 的 source 是 items[].sku_number 等；
+    目标列名（sku/item_name/...）由 ingest 的 item.* 映射负责转换，不在本层重命名。
+    """
+    keys = ("sku_number", "product_name", "quantity", "sale_amount", "commissions")
+    item = {k: record[k] for k in keys if record.get(k) is not None}
+    return [item] if item else []
+
+
+async def enrich_records(records: list[dict], *, template_code: str,
+                         effective_token: str, endpoint: str,
+                         credential_headers: Optional[dict], trace: Optional[CallTrace],
+                         db: Optional[Session], timeout_sec: float,
+                         secrets: Optional[list[str]] = None) -> dict:
+    """按模板协议补全 records，返回 {enriched: list[dict], stats: dict}。
+
+    输入 records 是协议层已解析、已脱敏的记录；本层只增量回写字段，不替换记录对象。
+    """
+    tpl = advertiser_api.template_by_code(template_code) or {}
+    proto = tpl.get("protocol") or {}
+    cfg = proto.get("enrich_advertiser") or {}
+    stats = {"advertiser_cached": 0, "advertiser_fetched": 0,
+             "advertiser_failed": 0, "items_assembled": 0}
+
+    # ---- 商品子表组装（flat_item）：幂等，已有 items[] 不覆盖 ----
+    if proto.get("flat_item"):
+        for r in records:
+            if isinstance(r, dict) and not r.get("items"):
+                built = _flat_items(r)
+                if built:
+                    r["items"] = built
+                    stats["items_assembled"] += 1
+
+    # ---- 广告主名称补查 ----
+    id_field = str(cfg.get("id_field") or "")
+    name_field = str(cfg.get("name_field") or "advertiser_name")
+    if not cfg or not id_field or not records:
+        return {"enriched": records, "stats": stats}
+
+    # 收集去重 MID（跳过空值）；同时保留顺序，保证 trace 可读。
+    mid_order: list[str] = []
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        mid = str(r.get(id_field) or "").strip()
+        if mid and mid not in mid_order:
+            mid_order.append(mid)
+    if not mid_order:
+        return {"enriched": records, "stats": stats}
+
+    cached = _cached_names(db, template_code, mid_order)
+    pending = [m for m in mid_order if m not in cached]
+    stats["advertiser_cached"] = len(cached)
+    resolved = dict(cached)
+
+    base = (endpoint or "").strip() or (tpl.get("default_endpoint") or "").rstrip("/")
+    path_tpl = str(cfg.get("endpoint_path") or "v2/advertisers/{mid}")
+    name_path = str(cfg.get("name_path") or "advertiser.name")
+    label = str(cfg.get("label") or "广告主名称补查")
+
+    headers = {"Content-Type": "application/json"}
+    if effective_token:
+        headers["Authorization"] = f"Bearer {effective_token}"
+    if credential_headers:
+        headers.update(credential_headers)
+
+    for mid in pending:
+        url = base.rstrip("/") + "/" + path_tpl.replace("{mid}", mid).lstrip("/")
+        started = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=timeout_sec, follow_redirects=False) as c:
+                resp = await c.get(url, headers=headers)
+            if trace is not None:
+                trace.add_response(resp, label=f"{label} / {mid}", kind="enrich",
+                                   started=started, method="GET")
+            if resp.status_code >= 400:
+                stats["advertiser_failed"] += 1
+                continue
+            body = resp.json()
+            name = _dig(body, name_path)
+            if name is None and isinstance(body, dict):
+                # /v2/advertisers 列表型返回兜底：advertisers[].{id,name}
+                for adv in (body.get("advertisers") or []):
+                    if isinstance(adv, dict) and str(adv.get("id") or "") == mid:
+                        name = adv.get("name")
+                        break
+            name = str(name or "").strip()
+            if not name:
+                stats["advertiser_failed"] += 1
+                continue
+            resolved[mid] = name
+            stats["advertiser_fetched"] += 1
+            _save_name(db, template_code, mid, name)
+        except Exception as exc:
+            stats["advertiser_failed"] += 1
+            if trace is not None:
+                trace.add(label=f"{label} / {mid}", kind="enrich", method="GET",
+                          url=url, headers=headers, status="failed",
+                          error=f"补查失败已降级：{type(exc).__name__}",
+                          duration_ms=int((time.monotonic() - started) * 1000))
+
+    # 回写 record：命中名称写 name_field；未命中写回 MID 兜底（若不写，报表该列为空）
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        mid = str(r.get(id_field) or "").strip()
+        if not mid:
+            continue
+        if mid in resolved:
+            r[name_field] = resolved[mid]
+        else:
+            r[name_field] = mid  # 降级：至少显示 MID，与旧行为一致
+
+    if trace is not None:
+        trace.add_info("广告主名称补全统计", {
+            "去重 MID 数": len(mid_order), "缓存命中": stats["advertiser_cached"],
+            "接口补查成功": stats["advertiser_fetched"],
+            "补查失败降级": stats["advertiser_failed"],
+        }, kind="enrich")
+    return {"enriched": records, "stats": stats}

@@ -1014,3 +1014,5 @@ class ApiTestOut(BaseModel):
     notes: List[str] = []
     merge_stats: dict = {}
     product_coverage: float = 0.0
+    # V4.198：广告主名称补查 / 商品组装统计（缓存命中、补查成功、失败降级）
+    enrich_stats: dict = {}

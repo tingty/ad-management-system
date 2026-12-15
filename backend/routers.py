@@ -4452,7 +4452,7 @@ async def _test_saved_connection(db: Session, r: ApiConnection,
         raise HTTPException(400, "Token 解密失败，请重新填写")
     result = await advertiser_api.test_connection(
         template_code=r.template_code or "", endpoint=r.endpoint or "", token=token,
-        cid=r.cid or "", since_event_date=since, before_event_date=before)
+        cid=r.cid or "", since_event_date=since, before_event_date=before, db=db)
     _record_test_result(r, result)
     db.commit()
     return result
@@ -4595,7 +4595,7 @@ async def api_advertiser_connection_test(body: ApiTestIn, db: Session = Depends(
     since, before = _test_window(body.since_event_date or "", body.before_event_date or "")
     result = await advertiser_api.test_connection(
         template_code=tpl_code, endpoint=endpoint, token=token, cid=cid,
-        since_event_date=since, before_event_date=before)
+        since_event_date=since, before_event_date=before, db=db)
     # 测试结果回写连接（HTTP code / 返回条数 / 脱敏错误），供状态浮层展示
     if body.connection_id:
         _record_test_result(r, result)

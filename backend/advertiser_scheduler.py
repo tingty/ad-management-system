@@ -348,7 +348,8 @@ async def fetch_window(db: Session, conn: ApiConnection, *, since: str, before: 
         result = await advertiser_api.test_connection(
             template_code=template_id, endpoint=conn.endpoint or "",
             token=token, cid=conn.cid or "", since_event_date=since,
-            before_event_date=before, since_commission_id=cursor, full_records=True)
+            before_event_date=before, since_commission_id=cursor, full_records=True,
+            db=db)
         if not result.get("ok"):
             raise RuntimeError(str(result.get("error") or "上游请求失败")[:300])
         stats["pages"] += 1

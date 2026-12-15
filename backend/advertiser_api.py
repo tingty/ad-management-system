@@ -312,6 +312,20 @@ PRESET_TEMPLATES: list[dict] = [
                 ],
             },
             "currency_fields": {"sale": {"path": "currency"}, "commission": {"path": "currency"}},
+            # V4.198：官方 Events 主接口只给 advertiser_id(MID)，没有名称；
+            # 按协议声明用同一 token 反查 Advertisers v2 补名。失败降级保留 MID。
+            "enrich_advertiser": {
+                "id_field": "advertiser_id",           # 从每条 record 取 MID
+                "name_field": "advertiser_name",        # 回写到 record（供 ingest 字段映射读取）
+                "endpoint_path": "v2/advertisers/{mid}",
+                "name_path": "advertiser.name",
+                "cache_table": "api_advertiser_name",
+                "label": "广告主名称补查",
+                "kind": "enrich",
+            },
+            # V4.198：官方 Events 是扁平单条流水（sku_number/product_name/quantity 在顶层），
+            # 没有 items[] 数组；协议声明后由 enrich 层组装，item.* 映射才生效。
+            "flat_item": True,
         },
     },
     {
@@ -671,7 +685,7 @@ def _test_envelope(*, ok: bool, error: str, count: int, http_code: int,
 async def test_connection(*, template_code: str, endpoint: str, token: str, cid: str,
                           since_event_date: str, before_event_date: str,
                           timeout_sec: float = 20.0, full_records: bool = False,
-                          since_commission_id: str = "") -> dict:
+                          since_commission_id: str = "", db=None) -> dict:
     """真实调用上游 API，逐条拉取 PublisherCommission 订单佣金明细。异常归为 ok=False。
 
     V4.128：请求 URL / GraphQL 请求体 / 上游完整响应原文统一返回，供「测试」右侧滑窗查阅；
@@ -794,6 +808,18 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
 
     parsed = advertiser_protocol.parse_response(template_code=template_code, body=body)
     records = [_redact_record(r, effective_token, secrets) for r in parsed["records"]]
+    # V4.198：协议驱动的补全层——广告主名称反查（带持久缓存）+ 扁平流水组装商品子表。
+    # 只在模板声明了相应能力时生效；失败降级不中断主链路，trace 自动纳入多接口展示。
+    enrich_stats: dict = {}
+    if records and ((tpl.get("protocol") or {}).get("enrich_advertiser")
+                    or (tpl.get("protocol") or {}).get("flat_item")):
+        import advertiser_enrich
+        enriched = await advertiser_enrich.enrich_records(
+            records, template_code=template_code, effective_token=effective_token,
+            endpoint=endpoint, credential_headers=credential_headers,
+            trace=trace, db=db, timeout_sec=timeout_sec, secrets=secrets)
+        records = enriched["enriched"]
+        enrich_stats = enriched["stats"]
     result = _env(
         ok=True, error="", count=parsed["count"], http_code=code,
         url=display_url, request_method=req["method"], payload=payload,
@@ -801,7 +827,7 @@ async def test_connection(*, template_code: str, endpoint: str, token: str, cid:
         payload_complete=parsed["complete"], max_commission_id=parsed["cursor"],
         record_object=(tpl.get("record_object") or "PublisherCommission"),
         record_count=len(records), sample_records=records[:10],
-        credential_note=credential_note)
+        credential_note=credential_note, enrich_stats=enrich_stats)
     if not records:
         if (tpl.get("protocol") or {}).get("style", "graphql") == "rest":
             result["hint"] = (

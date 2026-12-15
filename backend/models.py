@@ -544,6 +544,21 @@ class ApiFactItem(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class ApiAdvertiserName(Base):
+    """V4.198：广告主 MID → 名称持久缓存。补查接口失败时保留 MID，不写缓存。"""
+    __tablename__ = "api_advertiser_name"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    template_id = Column(String(64), nullable=False, index=True)
+    mid = Column(String(64), nullable=False, index=True)          # 上游广告主 ID（Rakuten advertiser_id）
+    name = Column(String(255), nullable=True)                     # 补查到的真实名称
+    source = Column(String(32), nullable=True)                    # api / pending
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    __table_args__ = (
+        UniqueConstraint("template_id", "mid", name="uq_api_advertiser_name_mid"),
+    )
+
+
 class ApiFactExt(Base):
     """模板特有字段扩展层：新兴字段先落原始层 + 这里，不急着改主表。"""
     __tablename__ = "api_fact_ext"
