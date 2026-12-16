@@ -4763,6 +4763,48 @@ async def api_advertiser_report_dimensions(_: User = Depends(require_roles(*ROLE
         {"key": k, "label": v} for k, v in advertiser_reports.DIMENSIONS.items()]}
 
 
+@router.get("/advertiser-data/reports/summary/options")
+async def api_advertiser_report_summary_options(db: Session = Depends(get_db),
+                                                _: User = Depends(require_roles(*ROLES))):
+    """V4.199：转化汇总表维度多选的可选值（owner 隔离，带上限标记）。"""
+    _ad_gate()
+    return advertiser_reports.summary_options(db, _.id)
+
+
+@router.get("/advertiser-data/reports/summary")
+async def api_advertiser_report_summary(connection_id: Optional[int] = None,
+                                        date_from: Optional[str] = None,
+                                        date_to: Optional[str] = None,
+                                        date_to_exclusive: Optional[str] = None,
+                                        currency_code: Optional[str] = None,
+                                        keyword: Optional[str] = None,
+                                        grain: str = advertiser_reports.DEFAULT_TIME_GRAIN,
+                                        advertiser_name: Optional[str] = None,
+                                        connection_name: Optional[str] = None,
+                                        template_name: Optional[str] = None,
+                                        event_name: Optional[str] = None,
+                                        campaign_name: Optional[str] = None,
+                                        page: int = 1, page_size: int = 20,
+                                        db: Session = Depends(get_db),
+                                        user: User = Depends(require_roles(*ROLES))):
+    """V4.199：转化汇总表——时间桶 + 维度组合聚合销售 / 佣金，明细事实表同源口径。
+
+    各维度支持多选（JSON 数组字符串），owner 隔离；本页合计只对数值字段求和。
+    """
+    _ad_gate()
+    multi = {
+        "advertiser_name": advertiser_name,
+        "connection_name": connection_name,
+        "template_name": template_name,
+        "event_name": event_name,
+        "campaign_name": campaign_name,
+    }
+    return advertiser_reports.summary(
+        db, user.id, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive, currency_code=currency_code, keyword=keyword,
+        grain=grain, multi=multi, page=page, page_size=page_size)
+
+
 @router.get("/advertiser-data/reports/kpi")
 async def api_advertiser_report_kpi(connection_id: Optional[int] = None,
                                     date_from: Optional[str] = None, date_to: Optional[str] = None,

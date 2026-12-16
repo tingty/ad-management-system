@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from models import ApiConnection
@@ -519,14 +519,236 @@ def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
         out.update(summaries.get(int(r["id"]), {}))
         return out
 
+    out_rows = [_row(r) for r in rows]
+    # V4.199：本页合计——只对数值字段求和，维度 / 文本列不参与，与当前页展示一致。
+    page_totals = {
+        "sale_amount_usd": round(sum(float(r.get("sale_amount_usd") or 0) for r in out_rows), 6),
+        "commission_amount_usd": round(sum(float(r.get("commission_amount_usd") or 0) for r in out_rows), 6),
+    }
     return {
-        "rows": [_row(r) for r in rows],
+        "rows": out_rows,
         "columns": _display_columns(visible_cols),
         "total": total,
         "page": page,
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size,
+        "page_totals": page_totals,
         "source_table": "api_unified_fact",
+    }
+
+
+# ---------------------------------------------------------------------------
+# V4.199：转化汇总表（纯读，明细事实表同源口径）
+# ---------------------------------------------------------------------------
+# 汇总 = 对 api_unified_fact 按「时间桶 + 维度组合」GROUP BY 后求和。
+# 与「转化日志」明细共用 _detail_where 过滤口径，保证所见即所得；
+# 不做订单净额归并（Q1 用户确认：明细事实表同源，冲正/取消按原值入账）。
+SUMMARY_DIMENSIONS = {
+    "advertiser_name": "广告主名称",
+    "connection_name": "广告主",
+    "template_name": "模板",
+    "event_name": "事件名称",
+    "campaign_name": "品牌名称",
+}
+SUMMARY_TIME_GRAINS = {"day": "天", "month": "月", "year": "年"}
+DEFAULT_TIME_GRAIN = "day"
+
+# 下拉多选选项的最大返回数，防止维度值膨胀拖垮响应
+SUMMARY_OPTION_LIMIT = 1000
+
+
+def _event_beijing_date_expr(alias: str = "f") -> str:
+    """事件北京日期表达式，与 details() 排序口径一致（精确时刻优先，否则 event_date）。"""
+    return (f"(CASE WHEN {alias}.event_at_utc IS NOT NULL "
+            f"THEN date({alias}.event_at_utc, '+8 hours') ELSE {alias}.event_date END)")
+
+
+def _time_bucket_expr(grain: str, alias: str = "f") -> str:
+    """把北京日期截成天 / 月 / 年时间桶。grain 已由白名单校验。"""
+    base = _event_beijing_date_expr(alias)
+    if grain == "month":
+        return f"substr({base}, 1, 7)"
+    if grain == "year":
+        return f"substr({base}, 1, 4)"
+    return f"substr({base}, 1, 10)"  # day
+
+
+def _parse_multi(raw: Any) -> list[str]:
+    """多选筛选值：JSON 数组字符串 → 去重后的字符串列表（空值剔除）。"""
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple)):
+        candidates = list(raw)
+    else:
+        text_value = str(raw).strip()
+        if not text_value:
+            return []
+        try:
+            import json
+            parsed = json.loads(text_value)
+            candidates = parsed if isinstance(parsed, list) else [text_value]
+        except (ValueError, TypeError):
+            candidates = [text_value]
+    out, seen = [], set()
+    for v in candidates:
+        s = str(v).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _summary_where(ids: list[int], *, connection_id: Optional[int] = None,
+                   date_from: Optional[str] = None, date_to: Optional[str] = None,
+                   date_to_exclusive: Optional[str] = None,
+                   currency_code: Optional[str] = None, keyword: Optional[str] = None,
+                   multi: Optional[dict[str, list[str]]] = None) -> tuple[str, dict, list[str]]:
+    """汇总筛选：时间 / 连接 / 币种 / 关键词与明细同源，维度改为多选 IN。
+
+    返回 (where 子句, 参数, 需要 expanding 的绑定参数名列表)。
+    """
+    clauses = ["f.connection_id IN :ids"]
+    params: dict[str, Any] = {"ids": ids or [-1]}
+    expanding = ["ids"]
+    if connection_id:
+        clauses.append("f.connection_id = :cid"); params["cid"] = connection_id
+    start = _boundary(date_from, end=False)
+    finish = _boundary(date_to, end=True)
+    exclusive = _exclusive_boundary(date_to, date_to_exclusive)
+    if start or finish or exclusive:
+        precise = ["f.event_at_utc IS NOT NULL"]
+        legacy = ["f.event_at_utc IS NULL"]
+        if start:
+            precise.append("f.event_at_utc >= :df")
+            legacy.append("f.event_date >= :df")
+            params["df"] = start
+        if exclusive:
+            precise.append("f.event_at_utc < :dtx")
+            params["dtx"] = exclusive
+        if finish:
+            legacy.append("f.event_date <= :dt")
+            params["dt"] = finish
+        clauses.append("((" + " AND ".join(precise) + ") OR (" + " AND ".join(legacy) + "))")
+    if currency_code:
+        clauses.append("f.currency_code = :currency_code")
+        params["currency_code"] = str(currency_code).strip().upper()
+    if keyword:
+        clauses.append("(f.order_id LIKE :kw OR f.commission_id LIKE :kw OR f.advertiser_name LIKE :kw)")
+        params["kw"] = f"%{keyword.strip()[:64]}%"
+    for column in SUMMARY_DIMENSIONS:
+        values = (multi or {}).get(column) or []
+        if values:
+            key = f"multi_{column}"
+            clauses.append(f"f.{column} IN :{key}")
+            params[key] = values
+            expanding.append(key)
+    return " AND ".join(clauses), params, expanding
+
+
+def summary_options(db: Session, owner_id: int) -> dict:
+    """各维度下拉多选的可选值（owner 隔离，去重，带上限标记）。"""
+    ids = _owned_ids(db, owner_id)
+    options: dict[str, list[str]] = {}
+    truncated: dict[str, bool] = {}
+    for column in SUMMARY_DIMENSIONS:
+        rows = db.execute(
+            text(f"""SELECT DISTINCT {column} AS v FROM api_unified_fact
+                     WHERE connection_id IN :ids AND {column} IS NOT NULL AND {column} <> ''
+                     ORDER BY v LIMIT :lim""").bindparams(
+                bindparam("ids", expanding=True)),
+            {"ids": ids or [-1], "lim": SUMMARY_OPTION_LIMIT + 1},
+        ).scalars().all()
+        values = [str(v) for v in rows]
+        truncated[column] = len(values) > SUMMARY_OPTION_LIMIT
+        options[column] = values[:SUMMARY_OPTION_LIMIT]
+    return {
+        "dimensions": [{"key": k, "label": v} for k, v in SUMMARY_DIMENSIONS.items()],
+        "time_grains": [{"key": k, "label": v} for k, v in SUMMARY_TIME_GRAINS.items()],
+        "options": options,
+        "truncated": truncated,
+        "option_limit": SUMMARY_OPTION_LIMIT,
+        "source_table": "api_unified_fact",
+    }
+
+
+def summary(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
+            date_from: Optional[str] = None, date_to: Optional[str] = None,
+            date_to_exclusive: Optional[str] = None,
+            currency_code: Optional[str] = None, keyword: Optional[str] = None,
+            grain: str = DEFAULT_TIME_GRAIN,
+            multi: Optional[dict[str, Any]] = None,
+            page: int = 1, page_size: int = 20) -> dict:
+    """转化汇总：时间桶 + 维度组合聚合销售 / 佣金金额，明细事实表同源口径。
+
+    - 维度多选（IN）与单选并存：任一维度传多选数组即按 IN 过滤；
+    - 金额按 api_unified_fact 原值求和（原币未换算），不归并订单净额；
+    - owner 隔离、参数绑定无拼接注入；分页与本页合计由同一批 rows 计算。
+    """
+    grain = grain if grain in SUMMARY_TIME_GRAINS else DEFAULT_TIME_GRAIN
+    ids = _owned_ids(db, owner_id)
+    multi_values = {c: _parse_multi((multi or {}).get(c)) for c in SUMMARY_DIMENSIONS}
+    where, params, expanding = _summary_where(
+        ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
+        date_to_exclusive=date_to_exclusive, currency_code=currency_code, keyword=keyword,
+        multi=multi_values)
+    binds = [bindparam(name, expanding=True) for name in expanding]
+
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or 20), 100))
+    offset = (page - 1) * page_size
+    bucket_expr = _time_bucket_expr(grain)
+    dim_cols = ", ".join(SUMMARY_DIMENSIONS)
+    group_cols = f"{bucket_expr}, {dim_cols}"
+
+    count_sql = text(
+        f"SELECT COUNT(*) FROM (SELECT 1 FROM api_unified_fact f WHERE {where} GROUP BY {group_cols})"
+    ).bindparams(*binds)
+    total = int(db.execute(count_sql, params).scalar() or 0)
+
+    sql = text(f"""SELECT {bucket_expr} AS time_bucket,
+            {dim_cols},
+            ROUND(SUM(COALESCE(f.sale_amount_usd, 0)), 6)       AS sale_amount_usd,
+            ROUND(SUM(COALESCE(f.commission_amount_usd, 0)), 6) AS commission_amount_usd
+        FROM api_unified_fact f
+        WHERE {where}
+        GROUP BY {group_cols}
+        ORDER BY time_bucket DESC, commission_amount_usd DESC, sale_amount_usd DESC
+        LIMIT :lim OFFSET :off""").bindparams(*binds)
+    rows = db.execute(sql, {**params, "lim": page_size, "off": offset}).mappings().all()
+
+    def _out(r):
+        item = {"time_bucket": _iso(r["time_bucket"]) or "—"}
+        for col in SUMMARY_DIMENSIONS:
+            item[col] = r[col] if r[col] not in (None, "") else "—"
+        item["sale_amount_usd"] = _num(r["sale_amount_usd"])
+        item["commission_amount_usd"] = _num(r["commission_amount_usd"])
+        return item
+
+    out_rows = [_out(r) for r in rows]
+    # 本页合计：只汇总当前页数值字段，维度列不参与；口径与当前页展示完全一致。
+    page_totals = {
+        "sale_amount_usd": round(sum(r["sale_amount_usd"] for r in out_rows), 6),
+        "commission_amount_usd": round(sum(r["commission_amount_usd"] for r in out_rows), 6),
+    }
+    columns = [{"column_key": "time_bucket", "label": SUMMARY_TIME_GRAINS[grain], "format": "text", "unit": ""}]
+    columns += [{"column_key": k, "label": v, "format": "text", "unit": ""}
+                for k, v in SUMMARY_DIMENSIONS.items()]
+    columns += [
+        {"column_key": "sale_amount_usd", "label": "销售金额", "format": "decimal2", "unit": ""},
+        {"column_key": "commission_amount_usd", "label": "佣金金额", "format": "decimal2", "unit": ""},
+    ]
+    return {
+        "rows": out_rows,
+        "columns": columns,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size,
+        "grain": grain,
+        "page_totals": page_totals,
+        "source_table": "api_unified_fact",
+        "note": "原币未换算；明细事实表同源口径，冲正/取消按原值入账",
+        "unavailable_metrics": list(UNAVAILABLE_METRICS),
     }
 
 

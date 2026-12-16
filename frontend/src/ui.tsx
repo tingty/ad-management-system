@@ -71,6 +71,54 @@ export function UiSelect({ className = '', children, ...rest }: SelectHTMLAttrib
   )
 }
 
+/** V4.199：下拉多选——复选框列表收纳于弹出面板，选后显示“已选 N 项”。
+ *  复用于转化汇总表的维度多选筛选；控件同时挂 ui-* 与 ad-* 类，沿用系统既有外观。 */
+export function UiMultiSelect({
+  options, value, onChange, placeholder = '全部', label,
+}: {
+  options: string[]
+  value: string[]
+  onChange: (values: string[]) => void
+  placeholder?: string
+  label?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const toggle = (opt: string) => {
+    onChange(value.includes(opt) ? value.filter(v => v !== opt) : [...value, opt])
+  }
+  const summary = value.length === 0 ? placeholder : (value.length <= 2 ? value.join('、') : `已选 ${value.length} 项`)
+  return (
+    <div className="ui-multiselect ad-multiselect">
+      {label && <span className="ui-multiselect-label ad-multiselect-label">{label}</span>}
+      <button type="button" className="ui-multiselect-trigger ad-multiselect-trigger"
+        onClick={() => setOpen(o => !o)} aria-expanded={open}>
+        <span className={value.length ? '' : 'ui-multiselect-ph'} title={summary}>{summary}</span>
+        <span className="ui-multiselect-caret">{open ? '▴' : '▾'}</span>
+      </button>
+      {open && (
+        <div className="ui-multiselect-panel ad-multiselect-panel">
+          <div className="ui-multiselect-tools">
+            <button type="button" onClick={() => onChange([])}>清空</button>
+            <span>可选 {options.length} 项</span>
+          </div>
+          <div className="ui-multiselect-list">
+            {options.length === 0 && <div className="ui-multiselect-empty">暂无可选项</div>}
+            {options.map(opt => (
+              <label className="ui-multiselect-item" key={opt}>
+                <input type="checkbox" checked={value.includes(opt)} onChange={() => toggle(opt)} />
+                <span>{opt}</span>
+              </label>
+            ))}
+          </div>
+          <div className="ui-multiselect-foot">
+            <button type="button" onClick={() => setOpen(false)}>完成</button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** 文本域：与创意工作台 cwb-supplement-input 同款。 */
 export function UiTextarea({ className = '', ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   return <textarea {...rest} className={join('ui-textarea cwb-supplement-input', className)} />

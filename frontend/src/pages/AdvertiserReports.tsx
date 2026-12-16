@@ -64,6 +64,9 @@ function money(v: number): string {
   return Number(v || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
 
+/** V4.199：末行合计只对「销售金额 / 佣金金额」两个数值统计字段求和；单价为派生均价不参与。 */
+const DETAIL_NUMERIC_KEYS = ['sale_amount_usd', 'commission_amount_usd']
+
 /** 原始层 payload_json 可能是「JSON 字符串」而非对象，先反序列化再缩进，避免整行转义不可读。 */
 function prettyPayload(v: unknown): string {
   if (typeof v === 'string') {
@@ -271,6 +274,20 @@ export default function AdvertiserReports() {
                   <td><button className="ad-link-btn">下钻</button></td>
                 </tr>
               ))}
+              {/* V4.199：末行本页合计——只有数值字段显示汇总值，维度 / 文本列留空 */}
+              {details.rows.length > 0 && details.page_totals && (
+                <tr className="ad-total-row">
+                  <td className="ad-row-index">本页合计</td>
+                  {details.columns.map((c) => (
+                    <td key={c.column_key} className={DETAIL_NUMERIC_KEYS.includes(c.column_key) ? 'ad-num' : ''}>
+                      {DETAIL_NUMERIC_KEYS.includes(c.column_key)
+                        ? money(details.page_totals![c.column_key as keyof typeof details.page_totals])
+                        : ''}
+                    </td>
+                  ))}
+                  <td></td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

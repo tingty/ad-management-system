@@ -114,7 +114,9 @@ class TestCompatibility(unittest.TestCase):
     def test_legacy_menu_and_flag_unchanged(self):
         app = _read("frontend/src/App.tsx")
         self.assertIn("label: '广告主API'", app)
-        self.assertIn("label: '广告主报表'", app)
+        # V4.199：「广告主报表」更名为「转化日志」，内部 key advertiserreports 不变。
+        self.assertIn("label: '转化日志'", app)
+        self.assertIn("key: 'advertiserreports'", app)
         ver = _read("backend/version.py")
         self.assertIn('ENABLE_ADVERTISER_DATA = True', ver)
 

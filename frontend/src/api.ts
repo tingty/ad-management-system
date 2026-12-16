@@ -1735,6 +1735,11 @@ export const advertiserApi = {
     req<ReportDetails>(`/api/advertiser-data/reports/details${qs(f)}`),
   reportDrilldown: (factId: number) =>
     req<ReportDrilldown>(`/api/advertiser-data/reports/drilldown/${factId}`),
+  // V4.199：转化汇总表——维度多选选项 + 聚合查询（明细事实表同源口径）
+  reportSummaryOptions: () =>
+    req<ReportSummaryOptions>('/api/advertiser-data/reports/summary/options'),
+  reportSummary: (f: ReportSummaryFilter = {}) =>
+    req<ReportSummary>(`/api/advertiser-data/reports/summary${qs(f)}`),
   // V4.142：导出当前筛选的全部明细 CSV（二进制下载，非 JSON）
   reportExport: (f: ReportFilter = {}) =>
     downloadFile(`/api/advertiser-data/reports/export${qs(f)}`),
@@ -1812,7 +1817,48 @@ export interface ReportDetails {
   page: number
   page_size: number
   total_pages: number
+  // V4.199：本页合计（只对数值字段），末行展示
+  page_totals?: { sale_amount_usd: number; commission_amount_usd: number }
   source_table: string
+}
+/* V4.199 · 转化汇总表：维度多选 + 时间桶聚合（明细事实表同源口径） */
+export interface ReportSummaryOptions {
+  dimensions: { key: string; label: string }[]
+  time_grains: { key: string; label: string }[]
+  options: Record<string, string[]>
+  truncated: Record<string, boolean>
+  option_limit: number
+  source_table: string
+}
+export interface ReportSummaryFilter {
+  connection_id?: number
+  date_from?: string
+  date_to?: string
+  date_to_exclusive?: string
+  currency_code?: string
+  keyword?: string
+  grain?: string
+  // 各维度多选：JSON 数组字符串，如 '["Nike","Adidas"]'
+  advertiser_name?: string
+  connection_name?: string
+  template_name?: string
+  event_name?: string
+  campaign_name?: string
+  page?: number
+  page_size?: number
+}
+export interface ReportSummary {
+  rows: Record<string, unknown>[]
+  columns: ReportColumn[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
+  grain: string
+  page_totals: { sale_amount_usd: number; commission_amount_usd: number }
+  source_table: string
+  note: string
+  unavailable_metrics: string[]
 }
 export interface ReportDrilldown {
   found: boolean

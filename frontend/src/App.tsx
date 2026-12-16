@@ -15,19 +15,20 @@ import MaterialWorkshop from './pages/MaterialWorkshop'
 import CwTaskDock from './CwTaskDock'
 import AdvertiserApi from './pages/AdvertiserApi'
 import AdvertiserReports from './pages/AdvertiserReports'
+import ConversionSummary from './pages/ConversionSummary'
 import ImitateVideo from './pages/ImitateVideo'
 
 /* V4.75：移除「素材创作平台」（素材创作 / 素材提示词）两个子模块及其独占代码，
    「素材历史」迁移为「创意工作台」的最后一个二级菜单；系统设置保留。 */
 type Tab = 'workshop' | 'workbench' | 'creativeanalysis' | 'speclibrary' | 'materialprompts' | 'history'
-  | 'llm' | 'accounts' | 'logs' | 'releasenotes' | 'advertiserapi' | 'advertiserreports' | 'imitatevideo'
+  | 'llm' | 'accounts' | 'logs' | 'releasenotes' | 'advertiserapi' | 'advertiserreports' | 'conversionsummary' | 'imitatevideo'
 
 const ROLE_LABEL: Record<string, string> = {
   admin: '管理员', manager: '投放经理', editor: '投放执行', viewer: '只读',
 }
 
 const TABS: Tab[] = ['workshop', 'workbench', 'creativeanalysis', 'speclibrary', 'materialprompts', 'history',
-  'llm', 'accounts', 'logs', 'releasenotes', 'advertiserapi', 'advertiserreports', 'imitatevideo']
+  'llm', 'accounts', 'logs', 'releasenotes', 'advertiserapi', 'advertiserreports', 'conversionsummary', 'imitatevideo']
 const SB_KEY = 'admb_sidebar'
 
 /* ---------------- 菜单结构：一级 → 二级 ---------------- */
@@ -68,18 +69,21 @@ const GROUP_WORKSHOP: NavGroup = {
   ],
 }
 
-/* V4.124 广告主数据：全新一级模块，下含「广告主API」「广告主报表」两个二级菜单。
-   与现有分组完全隔离，仅共享登录态与全局样式变量。 */
+/* V4.124 广告主数据：全新一级模块，与现有分组完全隔离，仅共享登录态与全局样式变量。
+   V4.199：「广告主报表」更名为「转化日志」（本就是全部推广的转化佣金明细日志）；
+   新增「转化汇总表」二级菜单，按时间桶 + 维度聚合销售 / 佣金金额。 */
 const GROUP_ADVERTISER_DATA: NavGroup = {
   name: '广告主数据',
   icon: 'database',
   items: [
     { key: 'advertiserapi', label: '广告主API', icon: 'cloud',
-      // V4.125：页头标题改为「API对接」，顶部解释文案删除；侧栏菜单名保持不变。
       pageTitle: 'API对接', desc: '' },
-    { key: 'advertiserreports', label: '广告主报表', icon: 'chart',
-      // V4.140：趋势 / 排行子模块已移除，描述改为当前真实能力，不再误导。
-      desc: '按订单佣金明细聚合，查看收入概览与筛选明细，并下钻到原始记录。' },
+    { key: 'advertiserreports', label: '转化日志', icon: 'chart',
+      pageTitle: '转化日志',
+      desc: '记录全部推广的转化佣金日志，展示完整明细、收入概览，并可下钻到原始记录。' },
+    { key: 'conversionsummary', label: '转化汇总表', icon: 'chart',
+      pageTitle: '转化汇总表',
+      desc: '按天 / 月 / 年时间粒度聚合广告主、模板、事件、品牌等维度的销售金额与佣金金额，支持多选筛选。' },
   ],
 }
 
@@ -161,7 +165,7 @@ function allowedTabs(user: User): Tab[] {
   const canEdit = ['admin', 'manager', 'editor'].includes(user.role)
   // V4.100：materialprompts 必须列入白名单，否则点击后被下方校验重定向回工作台。
   return [
-    ...(canEdit ? (['workshop', 'workbench', 'creativeanalysis', 'speclibrary', 'materialprompts', 'history', 'advertiserapi', 'advertiserreports', 'imitatevideo'] as Tab[]) : []),
+    ...(canEdit ? (['workshop', 'workbench', 'creativeanalysis', 'speclibrary', 'materialprompts', 'history', 'advertiserapi', 'advertiserreports', 'conversionsummary', 'imitatevideo'] as Tab[]) : []),
     ...(user.role === 'admin' ? (['llm', 'accounts', 'logs'] as Tab[]) : []),
     // 「新版通知」对所有角色开放，方便用户随时查阅每次优化与变更的版本内容
     'releasenotes',
@@ -438,6 +442,7 @@ export default function App() {
           {tab === 'logs' && isAdmin && <Logs />}
           {tab === 'advertiserapi' && isEditor && <AdvertiserApi />}
           {tab === 'advertiserreports' && isEditor && <AdvertiserReports />}
+          {tab === 'conversionsummary' && isEditor && <ConversionSummary />}
           {tab === 'imitatevideo' && isEditor && <ImitateVideo />}
           {tab === 'releasenotes' && <ReleaseNotes />}
         </div>

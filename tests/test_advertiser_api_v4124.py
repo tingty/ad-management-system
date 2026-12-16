@@ -130,7 +130,8 @@ class TestMenuIsolation(unittest.TestCase):
         self.assertIn("GROUP_ADVERTISER_DATA", app)
         self.assertIn("name: '广告主数据'", app)
         self.assertIn("label: '广告主API'", app)
-        self.assertIn("label: '广告主报表'", app)
+        # V4.199：「广告主报表」更名为「转化日志」，内部 key / 路由保持不变。
+        self.assertIn("label: '转化日志'", app)
         self.assertIn("advertiser-data/api", app)
         self.assertIn("advertiser-data/reports", app)
         # 现有分组仍在
