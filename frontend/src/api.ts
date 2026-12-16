@@ -1740,6 +1740,14 @@ export const advertiserApi = {
     req<ReportSummaryOptions>('/api/advertiser-data/reports/summary/options'),
   reportSummary: (f: ReportSummaryFilter = {}) =>
     req<ReportSummary>(`/api/advertiser-data/reports/summary${qs(f)}`),
+  // V4.200：历史「有广告主ID、无名称」补全（预览只读 / 运行受控回写）
+  backfillNamesPreview: () =>
+    req<{ pending: number; by_template: Record<string, number>; capped_at: number }>(
+      '/api/advertiser-data/reports/backfill/preview'),
+  backfillNamesRun: () =>
+    req<{ scanned: number; connections: number; resolved: number; already_cached: number;
+          failed: number; no_credential: number; errors: string[] }>(
+      '/api/advertiser-data/reports/backfill/run', { method: 'POST', body: '{}' }),
   // V4.142：导出当前筛选的全部明细 CSV（二进制下载，非 JSON）
   reportExport: (f: ReportFilter = {}) =>
     downloadFile(`/api/advertiser-data/reports/export${qs(f)}`),
@@ -1840,6 +1848,8 @@ export interface ReportSummaryFilter {
   grain?: string
   // 各维度多选：JSON 数组字符串，如 '["Nike","Adidas"]'
   advertiser_name?: string
+  // V4.200：广告主ID 与名称拆成两个独立维度。
+  advertiser_id?: string
   connection_name?: string
   template_name?: string
   event_name?: string

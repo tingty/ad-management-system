@@ -149,8 +149,9 @@ class TestAdvertiserEnrich(unittest.TestCase):
         # 成功补查的 MID 写真实名称
         self.assertEqual(enriched[0]["advertiser_name"], "Advertiser 53552")
         self.assertEqual(enriched[1]["advertiser_name"], "Advertiser 53552")
-        # 失败(403)降级保留 MID，不写缓存
-        self.assertEqual(enriched[2]["advertiser_name"], "999")
+        # V4.200：失败(403)名称留空，不再写 MID（ID 仍在 advertiser_id 字段独立落列）
+        self.assertEqual(enriched[2]["advertiser_name"], "")
+        self.assertEqual(enriched[2]["advertiser_id"], "999")
         self.assertEqual(out["stats"]["advertiser_fetched"], 1)
         self.assertEqual(out["stats"]["advertiser_failed"], 1)
         # 缓存表只落成功项
@@ -238,6 +239,8 @@ class TestEndToEndIngest(unittest.TestCase):
         fact = self.db.query(ApiUnifiedFact).filter_by(external_id="E2E-001").first()
         self.assertIsNotNone(fact)
         self.assertEqual(fact.advertiser_name, "Worry-Free Store")
+        # V4.200：广告主ID 独立落列，与名称拆开
+        self.assertEqual(fact.advertiser_id, "53552")
         items = self.db.query(ApiFactItem).filter_by(fact_id=fact.id).all()
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].sku, "TI0000990")

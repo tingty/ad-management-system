@@ -499,6 +499,10 @@ class ApiUnifiedFact(Base):
     currency_source = Column(String(128), nullable=True)               # 币种来源路径 / 模板默认值
     # ---- 20 个业务字段 ----
     commission_id = Column(String(64), nullable=True, index=True)      # 1 ID（复用，兼幂等键）
+    # V4.200：广告主ID 与 广告主名称拆成两个独立列。
+    # advertiser_id 是上游真实标识（Rakuten MID / CJ advertiserId / Awin advertiserId /
+    # PartnerStack company.key），归溯源元数据（不计入 20 业务字段）但报表可见可筛选。
+    advertiser_id = Column(String(128), nullable=True, index=True)     # 广告主ID（上游真实标识）
     advertiser_name = Column(String(255), nullable=True)               # 2 广告主名称
     order_id = Column(String(128), nullable=True, index=True)          # 3 订单号 / 合并键
     event_date = Column(Date, nullable=True, index=True)               # 4 事件日期

@@ -88,46 +88,28 @@ def _flat_items(record: dict) -> list[dict]:
     return [item] if item else []
 
 
-async def enrich_records(records: list[dict], *, template_code: str,
-                         effective_token: str, endpoint: str,
-                         credential_headers: Optional[dict], trace: Optional[CallTrace],
-                         db: Optional[Session], timeout_sec: float,
-                         secrets: Optional[list[str]] = None) -> dict:
-    """按模板协议补全 records，返回 {enriched: list[dict], stats: dict}。
+async def resolve_names(mids: list[str], *, template_code: str,
+                        effective_token: str, endpoint: str,
+                        credential_headers: Optional[dict], trace: Optional[CallTrace],
+                        db: Optional[Session], timeout_sec: float) -> tuple[dict[str, str], dict]:
+    """按模板协议把一组广告主 ID 解析为名称（带持久缓存），返回 (resolved, stats)。
 
-    输入 records 是协议层已解析、已脱敏的记录；本层只增量回写字段，不替换记录对象。
+    - resolved 只含真实补查到的名称，ID→名称一一对应；未解析的 MID 不进 resolved。
+    - V4.200：本函数不再把 MID 当名称兜底，未命中即缺名称，由调用方决定展示为空。
+    - 供 enrich_records（增量拉取）与补全端点（历史回填）共用，逻辑单一来源。
     """
     tpl = advertiser_api.template_by_code(template_code) or {}
     proto = tpl.get("protocol") or {}
     cfg = proto.get("enrich_advertiser") or {}
-    stats = {"advertiser_cached": 0, "advertiser_fetched": 0,
-             "advertiser_failed": 0, "items_assembled": 0}
+    stats = {"advertiser_cached": 0, "advertiser_fetched": 0, "advertiser_failed": 0}
 
-    # ---- 商品子表组装（flat_item）：幂等，已有 items[] 不覆盖 ----
-    if proto.get("flat_item"):
-        for r in records:
-            if isinstance(r, dict) and not r.get("items"):
-                built = _flat_items(r)
-                if built:
-                    r["items"] = built
-                    stats["items_assembled"] += 1
-
-    # ---- 广告主名称补查 ----
-    id_field = str(cfg.get("id_field") or "")
-    name_field = str(cfg.get("name_field") or "advertiser_name")
-    if not cfg or not id_field or not records:
-        return {"enriched": records, "stats": stats}
-
-    # 收集去重 MID（跳过空值）；同时保留顺序，保证 trace 可读。
     mid_order: list[str] = []
-    for r in records:
-        if not isinstance(r, dict):
-            continue
-        mid = str(r.get(id_field) or "").strip()
+    for mid in mids:
+        mid = str(mid or "").strip()
         if mid and mid not in mid_order:
             mid_order.append(mid)
-    if not mid_order:
-        return {"enriched": records, "stats": stats}
+    if not cfg or not mid_order:
+        return {}, stats
 
     cached = _cached_names(db, template_code, mid_order)
     pending = [m for m in mid_order if m not in cached]
@@ -177,25 +159,79 @@ async def enrich_records(records: list[dict], *, template_code: str,
             if trace is not None:
                 trace.add(label=f"{label} / {mid}", kind="enrich", method="GET",
                           url=url, headers=headers, status="failed",
-                          error=f"补查失败已降级：{type(exc).__name__}",
+                          error=f"补查失败已留空：{type(exc).__name__}",
                           duration_ms=int((time.monotonic() - started) * 1000))
 
-    # 回写 record：命中名称写 name_field；未命中写回 MID 兜底（若不写，报表该列为空）
+    if trace is not None:
+        trace.add_info("广告主名称补全统计", {
+            "去重广告主ID 数": len(mid_order), "缓存命中": stats["advertiser_cached"],
+            "接口补查成功": stats["advertiser_fetched"],
+            "补查失败留空": stats["advertiser_failed"],
+        }, kind="enrich")
+    return resolved, stats
+
+
+async def enrich_records(records: list[dict], *, template_code: str,
+                         effective_token: str, endpoint: str,
+                         credential_headers: Optional[dict], trace: Optional[CallTrace],
+                         db: Optional[Session], timeout_sec: float,
+                         secrets: Optional[list[str]] = None) -> dict:
+    """按模板协议补全 records，返回 {enriched: list[dict], stats: dict}。
+
+    输入 records 是协议层已解析、已脱敏的记录；本层只增量回写字段，不替换记录对象。
+    V4.200：广告主ID 与名称拆列——ID 由字段映射写到 fact.advertiser_id；本层只补
+    advertiser_name，补查不到就留空，绝不再把 MID 写进名称列。
+    """
+    tpl = advertiser_api.template_by_code(template_code) or {}
+    proto = tpl.get("protocol") or {}
+    cfg = proto.get("enrich_advertiser") or {}
+    stats = {"advertiser_cached": 0, "advertiser_fetched": 0,
+             "advertiser_failed": 0, "items_assembled": 0}
+
+    # ---- 商品子表组装（flat_item）：幂等，已有 items[] 不覆盖 ----
+    if proto.get("flat_item"):
+        for r in records:
+            if isinstance(r, dict) and not r.get("items"):
+                built = _flat_items(r)
+                if built:
+                    r["items"] = built
+                    stats["items_assembled"] += 1
+
+    # ---- 广告主名称补查 ----
+    id_field = str(cfg.get("id_field") or "")
+    name_field = str(cfg.get("name_field") or "advertiser_name")
+    if not cfg or not id_field or not records:
+        return {"enriched": records, "stats": stats}
+
+    mid_order = []
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        mid = str(r.get(id_field) or "").strip()
+        if mid and mid not in mid_order:
+            mid_order.append(mid)
+    if not mid_order:
+        return {"enriched": records, "stats": stats}
+
+    resolved, name_stats = await resolve_names(
+        mid_order, template_code=template_code, effective_token=effective_token,
+        endpoint=endpoint, credential_headers=credential_headers,
+        trace=trace, db=db, timeout_sec=timeout_sec)
+    for key in ("advertiser_cached", "advertiser_fetched", "advertiser_failed"):
+        stats[key] = name_stats.get(key, 0)
+
+    # 回写 record：命中名称写 name_field；未命中清空（ID 仍在 id_field，独立落列）
     for r in records:
         if not isinstance(r, dict):
             continue
         mid = str(r.get(id_field) or "").strip()
         if not mid:
             continue
-        if mid in resolved:
-            r[name_field] = resolved[mid]
+        resolved_name = resolved.get(mid)
+        if resolved_name:
+            r[name_field] = resolved_name
         else:
-            r[name_field] = mid  # 降级：至少显示 MID，与旧行为一致
+            # V4.200：失败不再写 MID 兜底，名称留空，ID/名称彻底拆开。
+            r[name_field] = ""
 
-    if trace is not None:
-        trace.add_info("广告主名称补全统计", {
-            "去重 MID 数": len(mid_order), "缓存命中": stats["advertiser_cached"],
-            "接口补查成功": stats["advertiser_fetched"],
-            "补查失败降级": stats["advertiser_failed"],
-        }, kind="enrich")
     return {"enriched": records, "stats": stats}

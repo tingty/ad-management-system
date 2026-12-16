@@ -56,6 +56,8 @@ GROUP BY f.template_id, f.connection_id, f.order_id
 FIELD_LABEL_SEED = [
     # column_key, label, unit, format, sort_no, visible, enum_map
     ("commission_id",          "ID / 佣金ID",      None,  "text",     1, True,  None),
+    # V4.200：广告主ID 与 广告主名称拆成两个独立列；ID 归溯源元数据（不计入 20 业务字段）。
+    ("advertiser_id",          "广告主ID",          None,  "text",     2, True,  None),
     ("advertiser_name",        "广告主名称",        None,  "text",     2, True,  None),
     # V4.156：报表溯源列——广告主（连接名）与模板，方便识别数据归属。
     # sort_no 与 advertiser_name 同为 2，ORDER BY sort_no,id 使其紧跟其后，
@@ -146,7 +148,9 @@ CJ_FIELD_MAP_SEED = [
     ("items[].totalCommissionUsd",      "item.commission_usd",                 "decimal",     "子表佣金（USD）"),
     # ---- 有请求但无统一列：落扩展层，零丢失 ----
     ("actionTrackerId",                 "ext.action_tracker_id",               "direct",      "广告主定义的动作 ID"),
-    ("advertiserId",                    "ext.advertiser_id",                   "direct",      "广告主 CID"),
+    # V4.200：广告主ID 独立列（与名称拆解）；ext.advertiser_id 保留原始值留痕。
+    ("advertiserId",                    "fact.advertiser_id",                  "direct",      "广告主ID（CJ advertiserId）"),
+    ("advertiserId",                    "ext.advertiser_id",                   "direct",      "广告主 CID（原始留痕）"),
     ("initiatingBrowser",               "ext.initiating_browser",              "direct",      "发起浏览器"),
     ("initiatingDeviceName",            "ext.initiating_device_name",          "direct",      "发起设备名"),
     ("initiatingDeviceType",            "ext.initiating_device_type",          "direct",      "发起设备类型"),
@@ -204,6 +208,8 @@ AWIN_FIELD_MAP_SEED = [
     ("saleAmount.currency",       "ext.sale_currency",         "direct", "销售币种"),
     ("commissionAmount.currency", "ext.commission_currency",   "direct", "佣金币种"),
     ("clickRefs.clickRef",        "ext.click_ref",             "direct", "广告主点击引用"),
+    # V4.200：广告主ID 独立列；ext.advertiser_id 保留原始值留痕。
+    ("advertiserId",              "fact.advertiser_id",        "direct", "广告主ID（Awin advertiserId）"),
     ("orderRef",                  "ext.order_ref",             "direct", "订单引用"),
     ("amended",                   "ext.amended",               "bool", "是否修正交易"),
     ("declineReason",             "ext.decline_reason",        "direct", "拒绝原因"),
@@ -239,6 +245,8 @@ PARTNERSTACK_FIELD_MAP_SEED = [
     ("transaction.amount_usd",    "fact.sale_amount_usd",      "cents_decimal", "交易额（美元分）→ 美元"),
     ("amount",                    "fact.commission_amount_usd", "cents_decimal", "Reward 金额（美元分）→ 美元"),
     ("__derived__is_void",        "fact.is_void",              "derived", "按订单净额归零判定取消单"),
+    # V4.200：广告主ID 独立列（PartnerStack 广告主=合作项目，稳定标识取 company.key）。
+    ("company.key",               "fact.advertiser_id",        "direct", "广告主ID（PartnerStack company.key）"),
     # ---- 扩展层：报表下钻可查阅，不挤占统一列 ----
     ("company.key",               "ext.company_key",           "direct", "合作项目 key"),
     ("company.id",                "ext.company_id",            "direct", "合作项目数字 ID"),
@@ -290,8 +298,10 @@ RAKUTEN_FIELD_MAP_SEED = [
     ("etransaction_id",           "fact.commission_id",        "direct", "交易 ID 作为佣金流水 ID"),
     # V4.198：广告主名称由补查层写入 advertiser_name（反查不到则回退 MID）；
     # 旧的 advertiser_id → fact.advertiser_name 映射由迁移显式删除，避免顺序覆盖不确定。
-    ("advertiser_name",           "fact.advertiser_name",      "direct", "广告主名称（Advertisers v2 补查，失败回退 MID）"),
-    ("advertiser_id",             "ext.advertiser_id",         "direct", "广告主 MID"),
+    ("advertiser_name",           "fact.advertiser_name",      "direct", "广告主名称（Advertisers v2 补查，失败留空）"),
+    # V4.200：广告主ID 独立列（Rakuten MID）；ext.advertiser_id 保留原始值留痕。
+    ("advertiser_id",             "fact.advertiser_id",        "direct", "广告主ID（Rakuten MID）"),
+    ("advertiser_id",             "ext.advertiser_id",         "direct", "广告主 MID（原始留痕）"),
     ("order_id",                  "fact.order_id",             "direct", "广告主订单号 / 合并键"),
     ("transaction_date",          "fact.event_date",           "rakuten_datetime", "下单时间（UTC）→ 事件日期"),
     ("process_date",              "fact.posting_date",         "rakuten_datetime", "Rakuten 处理时间（UTC）"),
@@ -974,6 +984,56 @@ def _migrate_v4197_1(conn) -> str:
             f"删除展示标签 {removed} 行；物理列已移除")
 
 
+def _migrate_v4200_1(conn) -> str:
+    """V4.200.1：广告主ID 与 广告主名称拆成两个独立列。
+
+    - 列 advertiser_id 由 create_all / ensure_schema 的补列逻辑建立，本迁移不写 DDL；
+    - 补一条可见展示名种子（advertiser_id → 广告主ID），幂等；
+    - 各模板重新 seed 字段映射，写入 fact.advertiser_id 行（幂等，已存在不覆盖）；
+    - 历史已落库行：从 api_fact_ext.data_json 反查原始 ID 回填 fact.advertiser_id
+      （advertiser_id / company_key / company_id 键，按模板约定优先级）；
+    - 不改动 advertiser_name：Rakuten 补查失败时名称列里的 MID 交由补全端点在
+      有 token 时刷新为真实名称，迁移阶段不臆造、不误删。
+    """
+    labels = _seed_field_labels(conn)
+    map_added = 0
+    for tpl, seed in (
+        (CJ_TEMPLATE_ID, CJ_FIELD_MAP_SEED),
+        (AWIN_TEMPLATE_ID, AWIN_FIELD_MAP_SEED),
+        (PARTNERSTACK_TEMPLATE_ID, PARTNERSTACK_FIELD_MAP_SEED),
+        (RAKUTEN_TEMPLATE_ID, RAKUTEN_FIELD_MAP_SEED),
+    ):
+        map_added += _seed_field_map(conn, tpl, seed)
+
+    # 表可能尚未有列（老库在 ensure_schema 补列之后才跑本迁移，这里再防御一次）。
+    cols = {c["name"] for c in inspect(conn).get_columns("api_unified_fact")}
+    backfilled = 0
+    if "advertiser_id" in cols:
+        rows = conn.execute(text("""SELECT f.id, f.template_id, x.data_json
+                                    FROM api_unified_fact f
+                                    LEFT JOIN api_fact_ext x ON x.fact_id=f.id
+                                    WHERE f.advertiser_id IS NULL OR f.advertiser_id=''""")).all()
+        for row in rows:
+            raw = row[2]
+            try:
+                data = json.loads(raw or "{}") if isinstance(raw, str) else (raw or {})
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            # 优先级：显式 advertiser_id → company_key（PartnerStack）→ company_id
+            value = (data.get("advertiser_id") or data.get("company_key")
+                     or data.get("company_id") or "")
+            value = str(value).strip() if value is not None else ""
+            if value:
+                conn.execute(text("""UPDATE api_unified_fact SET advertiser_id=:v,
+                                     updated_at=CURRENT_TIMESTAMP WHERE id=:id"""),
+                             {"v": value[:128], "id": row[0]})
+                backfilled += 1
+    return (f"广告主ID 独立列就绪；展示名 +{labels} 行，字段映射 +{map_added} 行；"
+            f"历史回填 {backfilled} 行")
+
+
 def _migrate_v4198_1(conn) -> str:
     """V4.198.1：Rakuten 广告主名称补查 + 产品名称/商品子表映射修正。
 
@@ -1024,6 +1084,7 @@ MIGRATIONS = [
     ("V4.195.1", "advertiser_currency_metadata", _migrate_v4195_1),
     ("V4.197.1", "advertiser_currency_merge", _migrate_v4197_1),
     ("V4.198.1", "advertiser_rakuten_enrich", _migrate_v4198_1),
+    ("V4.200.1", "advertiser_id_name_split", _migrate_v4200_1),
 ]
 
 
@@ -1177,6 +1238,8 @@ def verify_schema() -> dict:
                 "connection_name", "template_name", "event_at_utc",
                 # V4.195 / V4.197：币种溯源元数据，不计入 20 业务字段
                 "currency_code", "currency_source",
+                # V4.200：广告主ID 与名称拆列，ID 归溯源元数据，不计入 20 业务字段
+                "advertiser_id",
             }
         ]),
         "label_count": len(set(labels)),

@@ -43,11 +43,12 @@ class TestSubmitQueryContract(unittest.TestCase):
         self.assertIn("date_to: initialWindow.to", self.page)
 
     def test_first_load_uses_applied_without_waiting_for_click(self):
-        # 加载 effect 依赖 applied + page，首次渲染即以初始 applied 触发一次
+        # 加载 effect 依赖 applied + page（V4.200 追加 reloadTick 用于补全后重载），
+        # 首次渲染即以初始 applied 触发一次
         self.assertIn("useState<ReportFilter>(() => ({", self.page)
         self.assertIn("advertiserApi.reportKpi(applied)", self.page)
         self.assertIn("advertiserApi.reportDetails({ ...applied, page })", self.page)
-        self.assertIn("}, [applied, page])", self.page)
+        self.assertIn("}, [applied, page, reloadTick])", self.page)
         # 草稿的筛选控件不再各自 setPage(1) 触发刷新
         self.assertNotIn("setConnectionId(e.target.value ? Number(e.target.value) : ''); setPage(1)", self.page)
         self.assertNotIn("setRangeKey(''); setDateFrom(e.target.value); setPage(1)", self.page)

@@ -214,8 +214,9 @@ def _order_where(ids: list[int], *, connection_id: Optional[int] = None,
             dim_clauses.append(f"d.{column} = :dim_{column}")
             params[f"dim_{column}"] = value
     if keyword:
+        # V4.200：关键词同时匹配广告主ID 与名称。
         dim_clauses.append("(d.order_id LIKE :kw OR d.commission_id LIKE :kw "
-                           "OR d.advertiser_name LIKE :kw)")
+                           "OR d.advertiser_name LIKE :kw OR d.advertiser_id LIKE :kw)")
         params["kw"] = f"%{keyword.strip()[:64]}%"
     if dim_clauses:
         clauses.append(
@@ -457,7 +458,9 @@ def _detail_where(ids: list[int], *, connection_id: Optional[int] = None,
         if val:
             clauses.append(f"f.{col} = :{col}"); params[col] = val
     if keyword:
-        clauses.append("(f.order_id LIKE :kw OR f.commission_id LIKE :kw OR f.advertiser_name LIKE :kw)")
+        # V4.200：关键词同时匹配广告主ID 与名称（两列已拆开）。
+        clauses.append("(f.order_id LIKE :kw OR f.commission_id LIKE :kw "
+                       "OR f.advertiser_name LIKE :kw OR f.advertiser_id LIKE :kw)")
         params["kw"] = f"%{keyword.strip()[:64]}%"
     if currency_code:
         clauses.append("f.currency_code = :currency_code")
@@ -545,6 +548,8 @@ def details(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
 # 不做订单净额归并（Q1 用户确认：明细事实表同源，冲正/取消按原值入账）。
 SUMMARY_DIMENSIONS = {
     "advertiser_name": "广告主名称",
+    # V4.200：广告主ID 与名称拆成两个独立维度，可分别多选过滤。
+    "advertiser_id": "广告主ID",
     "connection_name": "广告主",
     "template_name": "模板",
     "event_name": "事件名称",
@@ -633,7 +638,9 @@ def _summary_where(ids: list[int], *, connection_id: Optional[int] = None,
         clauses.append("f.currency_code = :currency_code")
         params["currency_code"] = str(currency_code).strip().upper()
     if keyword:
-        clauses.append("(f.order_id LIKE :kw OR f.commission_id LIKE :kw OR f.advertiser_name LIKE :kw)")
+        # V4.200：关键词同时匹配广告主ID 与名称。
+        clauses.append("(f.order_id LIKE :kw OR f.commission_id LIKE :kw "
+                       "OR f.advertiser_name LIKE :kw OR f.advertiser_id LIKE :kw)")
         params["kw"] = f"%{keyword.strip()[:64]}%"
     for column in SUMMARY_DIMENSIONS:
         values = (multi or {}).get(column) or []

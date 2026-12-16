@@ -154,8 +154,10 @@ class TestSummaryBackend(unittest.TestCase):
 
     def test_summary_options(self):
         opts = advertiser_reports.summary_options(self.db, 1)
+        # V4.200：新增广告主ID 独立维度
         self.assertEqual({d["key"] for d in opts["dimensions"]},
-                         {"advertiser_name", "connection_name", "template_name", "event_name", "campaign_name"})
+                         {"advertiser_name", "advertiser_id", "connection_name", "template_name",
+                          "event_name", "campaign_name"})
         self.assertIn("Nike", opts["options"]["advertiser_name"])
         self.assertIn("Adidas", opts["options"]["advertiser_name"])
         # 他人广告主（本例也是 Nike）不产生额外值；Conn-Other 不应出现

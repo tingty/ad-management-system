@@ -4744,6 +4744,27 @@ async def api_advertiser_replay(template_id: str = "cj_publisher_commissions",
         dry_run=dry_run, limit=limit)
 
 
+@router.get("/advertiser-data/reports/backfill/preview")
+async def api_advertiser_backfill_preview(db: Session = Depends(get_db),
+                                          _: User = Depends(require_roles(*ROLES))):
+    """V4.200：预览 owner 名下「有广告主ID、无广告主名称」的待补全行数（只读）。"""
+    _ad_gate()
+    import advertiser_backfill
+    return advertiser_backfill.preview(db, _.id)
+
+
+@router.post("/advertiser-data/reports/backfill/run")
+async def api_advertiser_backfill_run(db: Session = Depends(get_db),
+                                      _: User = Depends(require_roles(*CAN_EDIT))):
+    """V4.200：对历史「有广告主ID、无广告主名称」行按连接凭据反查补名（受控回写）。
+
+    凭据取自连接里已加密存储的 token，服务端解密使用；不接收、不回显、不落日志。
+    """
+    _ad_gate()
+    import advertiser_backfill
+    return await advertiser_backfill.backfill_advertiser_names(db, _.id)
+
+
 # ---------------------------------------------------------------------------
 # V4.135 / P3：广告主报表（纯读，口径见 advertiser_reports 模块说明）
 # ---------------------------------------------------------------------------
@@ -4780,6 +4801,7 @@ async def api_advertiser_report_summary(connection_id: Optional[int] = None,
                                         keyword: Optional[str] = None,
                                         grain: str = advertiser_reports.DEFAULT_TIME_GRAIN,
                                         advertiser_name: Optional[str] = None,
+                                        advertiser_id: Optional[str] = None,
                                         connection_name: Optional[str] = None,
                                         template_name: Optional[str] = None,
                                         event_name: Optional[str] = None,
@@ -4794,6 +4816,8 @@ async def api_advertiser_report_summary(connection_id: Optional[int] = None,
     _ad_gate()
     multi = {
         "advertiser_name": advertiser_name,
+        # V4.200：广告主ID 独立维度，可单独多选过滤。
+        "advertiser_id": advertiser_id,
         "connection_name": connection_name,
         "template_name": template_name,
         "event_name": event_name,

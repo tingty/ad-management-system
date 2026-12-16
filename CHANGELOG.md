@@ -2,6 +2,35 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.200 广告主ID与广告主名称拆分：独立列、映射修正与历史补全
+**发布日期**：2026-12-16 10:55
+**变更类型**：优化 / 修复
+**涉及模块**：统一事实表、字段映射、Rakuten 补查层、历史补全端点、转化日志与转化汇总表、前端报表、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：修复「广告主ID」与「广告主名称」两个独立字段在报表中被混用的问题。根因是统一事实表只有 advertiser_name 一列、上游 ID 散落在扩展层，且 Rakuten 广告主名称补查失败时会把 MID 当作名称写回。本次把 ID 拆成独立列 advertiser_id（溯源元数据，不计入 20 业务字段但报表可见可筛选可汇总），各模板字段映射同步补齐；补查失败不再写 MID 到名称列，名称留空；新增按已配置连接凭据反查的历史补全端点，将有 ID 无名称的存量行补成真实名称；转化日志明细与转化汇总表均把两字段清晰分开展示。
+**更新要点**
+- 【修复】`backend/models.py` 的 `ApiUnifiedFact` 新增 `advertiser_id`（String(128)、可空、索引）独立列，与 `advertiser_name` 彻底拆开；迁移 V4.200.1 由 ensure_schema 补列建立，新增展示名种子「广告主ID」，仍归溯源元数据不计入 20 业务字段。
+- 【修复】`backend/migrations.py` 四个有效模板字段映射补齐 ID 落列：CJ / Awin `advertiserId → fact.advertiser_id`、PartnerStack `company.key → fact.advertiser_id`、Rakuten `advertiser_id → fact.advertiser_id`；原 `ext.advertiser_id` 保留作原始值留痕；删除旧的「advertiser_id 写进 fact.advertiser_name」映射，消除顺序覆盖歧义。Impact 真实报表无独立广告主ID，不臆造。
+- 【修复】`backend/migrations.py` 迁移 V4.200.1 从 `api_fact_ext.data_json` 按 `advertiser_id` / `company_key` / `company_id` 优先级回填历史事实行的 advertiser_id；不改动 advertiser_name，历史降级名称交由补全端点在有凭据时刷新，迁移阶段不伪造名称。
+- 【修复】`backend/advertiser_enrich.py` 抽出 `resolve_names()` 供增量拉取与历史补全共用；补查失败从「回写 MID 兜底」改为「名称留空」，MID 只保留在 ID 字段独立落列，根除 ID 冒充名称。V4.198 专项测试同步更新失败断言。
+- 【新增】`backend/advertiser_backfill.py` 历史补全模块：按 owner 隔离扫描「有广告主ID、无名称或名称恰为 MID」的存量行，按连接分组去重 MID，用连接里已加密存储的凭据服务端解密后反查名称接口，命中写回 advertiser_name 并复用持久缓存；凭据只在内存使用，不接收、不回显、不落日志，单连接失败不影响其他连接。
+- 【新增】`backend/routers.py` 新增只读预览 `GET /advertiser-data/reports/backfill/preview`（按模板统计待补全行数）与受控运行 `POST /advertiser-data/reports/backfill/run`（仅编辑角色，受控回写）。
+- 【优化】`backend/advertiser_reports.py` 转化汇总表 `SUMMARY_DIMENSIONS` 新增 advertiser_id 独立维度，支持下拉多选与分组；明细 / 汇总 / KPI 关键词筛选同步支持按广告主ID命中；`routers.py` summary 路由增加 advertiser_id 参数。
+- 【优化】`frontend/src/api.ts` 新增补全预览 / 运行方法，ReportSummaryFilter 增加 advertiser_id；`frontend/src/pages/ConversionSummary.tsx` 维度多选由后端配置驱动自动纳入新字段；`frontend/src/pages/AdvertiserReports.tsx` 在明细面板新增「补全广告主名称 (N)」按钮，仅在有待补全行时显示，运行后用独立 reloadTick 刷新报表（保持「只有查询写 applied」契约）。
+- 【测试】新增 `tests/test_advertiser_id_name_split_v4200.py`（10 项：模型/映射/迁移回填/补查留空/汇总维度/关键词命中/补全预览与运行/无凭据降级）；V4.198 / V4.199 / V4.141 相关断言按新口径同步更新。
+
+**本次优化与更改的功能 / 模块**
+- 【修复】统一事实表与字段映射：广告主ID 独立列 + 四模板 ID 落列 + 历史回填。
+- 【修复】Rakuten 补查层：ID / 名称彻底拆开，失败名称留空不写 MID。
+- 【新增】历史补全端点与前端入口：按已配置连接凭据反查补名，凭据不出本机。
+- 【优化】转化日志与转化汇总表：新增广告主ID列与维度，关键词可按 ID 命中。
+
+**影响范围**
+- 前端 / 后端 / 数据 / 兼容性：涉及统一事实表新增可空列（旧数据由迁移回填、不破坏现有接口）、字段映射、补查层、报表查询与前端两表；旧书签、hash 路由、权限白名单与既有报表口径保持兼容；无凭据泄露、不改变金额与计佣口径。
+
+**验证**
+- 专项 10/10、广告主相关 409/409、全量 1328（1 个已知基线 error：scheduler_info 共享库缺 system_state 表，与本次无关）、前端 build、发版校验通过。
+- 线上待目标机部署后按用户规则真实登录验收，并用真实连接凭据执行历史补全、核对广告主ID与名称两列。
+
 ## V4.199 转化日志更名与转化汇总表
 **发布日期**：2026-12-16 10:10
 **变更类型**：新增 / 优化

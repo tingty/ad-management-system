@@ -104,6 +104,11 @@ export default function AdvertiserReports() {
   const [loading, setLoading] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // V4.200：历史「有广告主ID、无名称」补全（预览 + 受控运行）。
+  const [nameBackfillPending, setNameBackfillPending] = useState(0)
+  const [nameBackfilling, setNameBackfilling] = useState(false)
+  // 补全成功后触发 KPI + 明细重载（不改 applied，保持「只有查询写 applied」契约）。
+  const [reloadTick, setReloadTick] = useState(0)
 
   // 快捷区间与手动日期统一推导为 UTC 时间窗；日期输入框始终显示北京日期。
   const timeWindow = useMemo(() => {
@@ -151,8 +156,31 @@ export default function AdvertiserReports() {
       setColumns(labels?.columns || [])
       setDimensions(dims?.dimensions || [])
     }).catch((e) => alive && setError(e?.message || '配置加载失败'))
+    // V4.200：预览待补全的广告主名称数量（只读，不触发上游请求）。
+    advertiserApi.backfillNamesPreview()
+      .then((p) => alive && setNameBackfillPending(p?.pending || 0))
+      .catch(() => {})
     return () => { alive = false }
   }, [])
+
+  // V4.200：受控运行历史名称补全，完成后刷新预览与当前报表。
+  async function runNameBackfill() {
+    if (nameBackfilling) return
+    setNameBackfilling(true); setError(null)
+    try {
+      const r = await advertiserApi.backfillNamesRun()
+      const p = await advertiserApi.backfillNamesPreview()
+      setNameBackfillPending(p?.pending || 0)
+      if (r?.resolved > 0) {
+        // 触发 KPI + 明细重载（独立 tick，不动 applied）
+        setReloadTick((t) => t + 1)
+      }
+    } catch (e: any) {
+      setError(e?.message || '广告主名称补全失败')
+    } finally {
+      setNameBackfilling(false)
+    }
+  }
 
   // 仅已提交条件变化 / 翻页才刷新 KPI + 明细；两块共用同一份 applied，口径一致。
   // 首次进入时 applied 已用默认「本月」初始化，因此会自动加载一次默认数据。
@@ -168,7 +196,7 @@ export default function AdvertiserReports() {
     }).catch((e) => alive && setError(e?.message || '报表加载失败'))
       .finally(() => alive && setLoading(false))
     return () => { alive = false }
-  }, [applied, page])
+  }, [applied, page, reloadTick])
 
   const colBy = (key: string) => columns.find((c) => c.column_key === key)
 
@@ -248,6 +276,12 @@ export default function AdvertiserReports() {
           <button className="btn" onClick={exportCurrent} disabled={exporting || loading || details.total === 0}>
             {exporting ? '导出中…' : '导出 CSV'}
           </button>
+          {nameBackfillPending > 0 && (
+            <button className="btn" onClick={runNameBackfill} disabled={nameBackfilling || loading}
+              title="对历史「有广告主ID、无名称」的记录按已配置连接凭据反查补全，凭据不出本机">
+              {nameBackfilling ? '补全中…' : `补全广告主名称 (${nameBackfillPending})`}
+            </button>
+          )}
         </div>
         <div className="ad-table-wrap">
           <table className="ad-table">
