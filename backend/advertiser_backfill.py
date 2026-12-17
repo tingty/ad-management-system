@@ -85,7 +85,8 @@ async def backfill_advertiser_names(db: Session, owner_id: int, *,
     limit = max(1, min(int(limit or 500), 2000))
     facts = _pending_facts(db, owned_connection_ids(db, owner_id), limit)
     stats = {"scanned": len(facts), "connections": 0, "resolved": 0,
-             "already_cached": 0, "failed": 0, "no_credential": 0, "errors": []}
+             "cleared": 0, "already_cached": 0, "failed": 0,
+             "no_credential": 0, "errors": []}
 
     if not facts:
         return stats
@@ -120,16 +121,27 @@ async def backfill_advertiser_names(db: Session, owner_id: int, *,
                 timeout_sec=timeout_sec)
             stats["already_cached"] += int(rstats.get("advertiser_cached", 0))
             stats["failed"] += int(rstats.get("advertiser_failed", 0))
-            if resolved:
-                # 只回写命中真实名称的行；未命中的 MID 不再写入名称列。
-                for fid in group["fact_ids"]:
-                    fact = db.query(ApiUnifiedFact).filter_by(id=fid).first()
-                    if not fact:
-                        continue
-                    name = resolved.get(str(fact.advertiser_id or ""))
-                    if name and name != fact.advertiser_name:
+            # V4.201：扫描到的都是「名称为空 / 名称==ID」的存量行。
+            # 补到真名 → 写入；补不到（含接口返回同名被 resolve_names 拦下）
+            # → 若当前名称恰为 MID，清空为 None，让报表显示 —，彻底消除两列同值。
+            touched = False
+            for fid in group["fact_ids"]:
+                fact = db.query(ApiUnifiedFact).filter_by(id=fid).first()
+                if not fact:
+                    continue
+                mid = str(fact.advertiser_id or "").strip()
+                name = advertiser_enrich._valid_name(resolved.get(mid), mid)
+                current = str(fact.advertiser_name or "").strip()
+                if name:
+                    if name != current:
                         fact.advertiser_name = name
                         stats["resolved"] += 1
+                        touched = True
+                elif current and mid and current == mid:
+                    fact.advertiser_name = None
+                    stats["cleared"] += 1
+                    touched = True
+            if touched:
                 db.commit()
         except Exception as exc:
             stats["failed"] += 1

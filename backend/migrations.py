@@ -1034,6 +1034,42 @@ def _migrate_v4200_1(conn) -> str:
             f"历史回填 {backfilled} 行")
 
 
+def _migrate_v4200_2(conn) -> str:
+    """V4.200.2：清理「广告主名称 == 广告主ID」存量脏值与缓存污染。
+
+    背景：V4.198 补查失败曾把 MID 写进 advertiser_name；V4.200 拆列时未清存量。
+    本迁移做两件幂等清理（严格字符串相等，TRIM 后比较；纯展示数据，不臆造真名）：
+      - api_unified_fact：名称非空且与 advertiser_id 相等的行，清空名称（报表显示 —）；
+      - api_advertiser_name：name 与 mid 相等的污染缓存条目删除，交给补查重解。
+    真名回填由补全端点在下次拉取 / 手动触发时完成，本迁移不请求上游、不用凭据。
+    """
+    cols = {c["name"] for c in inspect(conn).get_columns("api_unified_fact")}
+    cleared = 0
+    if "advertiser_id" in cols and "advertiser_name" in cols:
+        cleared = conn.execute(text("""
+            UPDATE api_unified_fact
+               SET advertiser_name = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE advertiser_name IS NOT NULL AND advertiser_name <> ''
+               AND advertiser_id IS NOT NULL AND advertiser_id <> ''
+               AND TRIM(advertiser_name) = TRIM(advertiser_id)
+        """)).rowcount
+
+    cache_cleared = 0
+    try:
+        cache_cols = {c["name"] for c in inspect(conn).get_columns("api_advertiser_name")}
+        if {"name", "mid"}.issubset(cache_cols):
+            cache_cleared = conn.execute(text("""
+                DELETE FROM api_advertiser_name
+                 WHERE name IS NOT NULL AND mid IS NOT NULL
+                   AND TRIM(name) = TRIM(mid)
+            """)).rowcount
+    except Exception:
+        cache_cleared = 0  # 老库可能无缓存表，跳过不影响主清理
+
+    return (f"名称==ID 存量清理：事实表清空 {cleared} 行，"
+            f"缓存污染删除 {cache_cleared} 行")
+
+
 def _migrate_v4198_1(conn) -> str:
     """V4.198.1：Rakuten 广告主名称补查 + 产品名称/商品子表映射修正。
 
@@ -1085,6 +1121,7 @@ MIGRATIONS = [
     ("V4.197.1", "advertiser_currency_merge", _migrate_v4197_1),
     ("V4.198.1", "advertiser_rakuten_enrich", _migrate_v4198_1),
     ("V4.200.1", "advertiser_id_name_split", _migrate_v4200_1),
+    ("V4.200.2", "advertiser_name_equals_id_cleanup", _migrate_v4200_2),
 ]
 
 

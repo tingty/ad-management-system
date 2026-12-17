@@ -40,22 +40,47 @@ def _dig(obj: Any, path: str) -> Any:
     return cur
 
 
+def _valid_name(name: Any, mid: Any) -> str:
+    """V4.201：广告主名称有效性唯一判定——非空，且 trim 后不得等于广告主ID。
+
+    用户口径（2026-12-17）：严格字符串相等即判脏，不要求是纯数字。
+    Rakuten 上一次补查失败曾把 MID 当名称写回，缓存/上游都可能返回 name==mid，
+    统一在这里拦一次，杜绝「广告主名称 == 广告主ID」两列同值。
+    返回归一后的名称；无效返回空串（调用方据此留空或计失败）。
+    """
+    n = str(name or "").strip()
+    m = str(mid or "").strip()
+    if not n or (m and n == m):
+        return ""
+    return n
+
+
 def _cached_names(db: Optional[Session], template_code: str,
                   mids: list[str]) -> dict[str, str]:
-    """读持久缓存；无 db 时返回空（测试抽屉未落库路径也能补查，只是不缓存）。"""
+    """读持久缓存；无 db 时返回空（测试抽屉未落库路径也能补查，只是不缓存）。
+
+    V4.201：过滤 name==mid 的历史污染条目（视为未命中，交给补查重解）。
+    """
     if db is None or not mids:
         return {}
     try:
         rows = db.query(ApiAdvertiserName).filter(
             ApiAdvertiserName.template_id == template_code,
             ApiAdvertiserName.mid.in_(mids)).all()
-        return {str(r.mid): str(r.name or "") for r in rows if r.name}
+        out: dict[str, str] = {}
+        for r in rows:
+            name = _valid_name(r.name, r.mid)
+            if name:
+                out[str(r.mid)] = name
+        return out
     except Exception:
         return {}
 
 
 def _save_name(db: Optional[Session], template_code: str, mid: str,
                name: str, source: str = "api") -> None:
+    # V4.201：拒绝把 MID 当名称写进缓存，避免污染持久层反复命中。
+    name = _valid_name(name, mid)
     if db is None or not name:
         return
     try:
@@ -147,7 +172,9 @@ async def resolve_names(mids: list[str], *, template_code: str,
                     if isinstance(adv, dict) and str(adv.get("id") or "") == mid:
                         name = adv.get("name")
                         break
-            name = str(name or "").strip()
+            # V4.201：补查返回的 name 若等于 MID（上游 name 字段是数字 / 兜底取到 id），
+            # 视为未解析到真实名称，计失败、不写缓存，避免 ID 冒充名称。
+            name = _valid_name(name, mid)
             if not name:
                 stats["advertiser_failed"] += 1
                 continue
