@@ -1832,6 +1832,10 @@ export interface ReportDetails {
 /* V4.199 · 转化汇总表：维度多选 + 时间桶聚合（明细事实表同源口径） */
 export interface ReportSummaryOptions {
   dimensions: { key: string; label: string }[]
+  // V4.202：固定/可选维度、默认勾选，供「显示字段」区渲染
+  fixed_dimensions: string[]
+  optional_dimensions: string[]
+  default_group_dims: string[]
   time_grains: { key: string; label: string }[]
   options: Record<string, string[]>
   truncated: Record<string, boolean>
@@ -1844,8 +1848,12 @@ export interface ReportSummaryFilter {
   date_to?: string
   date_to_exclusive?: string
   currency_code?: string
+  // V4.202：币种多选（JSON 数组字符串）
+  currency_codes?: string
   keyword?: string
   grain?: string
+  // V4.202：勾选的显示字段（JSON 数组字符串），决定分组
+  group_dims?: string
   // 各维度多选：JSON 数组字符串，如 '["Nike","Adidas"]'
   advertiser_name?: string
   // V4.200：广告主ID 与名称拆成两个独立维度。
@@ -1865,6 +1873,7 @@ export interface ReportSummary {
   page_size: number
   total_pages: number
   grain: string
+  group_dims?: string[]
   page_totals: { sale_amount_usd: number; commission_amount_usd: number }
   source_table: string
   note: string

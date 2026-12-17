@@ -2,6 +2,32 @@
 
 按《在线营销素材管理平台-版本开发规划.docx》的顺序交付，每个版本都是可独立验收的垂直切片。
 
+## V4.202 转化汇总表：显示字段可选与筛选区分层
+
+**发布日期**：2026-12-17 15:05
+**变更类型**：新增 / 优化
+**涉及模块**：转化汇总表、汇总聚合后端、前端筛选区、样式、专项测试、发版数据、新版通知、系统版本
+**变更摘要**：优化「广告主数据 / 转化汇总表」。原汇总表固定按全部 6 个维度分组、列全量展示、所有下拉多选平铺，无法自定义。本轮实现「显示字段可选 + 勾选即聚合」：时间粒度天/月/年三选一必选；广告主(connection_name)与模板(template_name)作为渠道来源关键信息锁定显示；广告主名称默认勾选、广告主ID/事件名称/品牌名称可选，勾选的维度进入 GROUP BY 聚合，未勾选则合并。筛选区重构为「常用筛选」常驻（时间区间 / 广告主名称 / 模板 / 币种下拉多选）与「更多筛选」折叠（其余维度 / API 连接 / 关键词）；取消勾选某维度时联动隐藏其筛选控件并清除已选值。
+
+**更新要点**
+- 【新增】`backend/advertiser_reports.py` 新增 `SUMMARY_FIXED_DIMENSIONS`（广告主/模板恒定分组）、`SUMMARY_OPTIONAL_DIMENSIONS`（4 个可选）、`DEFAULT_GROUP_DIMS`（advertiser_name）；`summary()` 新增 `group_dims` 参数（JSON 数组，白名单校验）——固定维度恒定进 GROUP BY，可选维度仅勾选者进；`columns` / `rows` / `group_dims` 按实际分组维度返回；不传 `group_dims` 时按全维度，兼容 V4.199 旧调用。
+- 【新增】币种多选：`summary()` 新增 `currency_codes`（JSON 数组，IN 过滤）与单值 `currency_code` 取交集；`summary_options()` 返回 `currencies` 候选与 `fixed_dimensions` / `optional_dimensions` / `default_group_dims` 配置，供前端单一事实源渲染。
+- 【优化】`backend/routers.py` 汇总路由新增 `group_dims` / `currency_codes` 查询参数并透传；owner 隔离、参数绑定无拼接注入不变。
+- 【优化】`frontend/src/pages/ConversionSummary.tsx` 重写：顶部「显示字段」区（三选一 radio 必选 + 6 维度勾选，固定维度禁用并标「必选」）；筛选区拆「常用筛选」（时间/广告主名称/模板/币种多选）常驻 +「更多筛选」折叠默认收起；联动——取消勾选可选维度时清除其筛选值、提交只传勾选维度；表格按后端返回的 group_dims 列渲染，末行本页合计与加载条数保持。
+- 【优化】`frontend/src/api.ts` 的 `ReportSummaryOptions` / `ReportSummaryFilter` / `ReportSummary` 增加 group_dims / currency_codes / fixed/optional/default 字段；`frontend/src/styles.css` 新增显示字段区与筛选折叠样式（沿用现有 CSS 变量，禁内联硬编码）。
+- 【测试】新增 `tests/test_advertiser_summary_fields_v4202.py`（13 项：动态分组改变组数 / 固定维度恒定 / 全维度兼容 / JSON 解析 / 非法维度忽略 / 币种多选 / options 配置 / 前端契约）；V4.199 白盒断言按新实现同步更新。
+
+**本次优化与更改的功能 / 模块**
+- 【新增】显示字段可选 + 勾选即聚合：时间三选一必选、广告主/模板锁定、4 个可选维度按需进入 GROUP BY。
+- 【优化】筛选区分层：常用（时间/广告主名称/模板/币种）常驻，其余折叠；取消勾选联动隐藏并清除筛选。
+- 【优化】后端汇总聚合支持动态维度与币种多选，保持 owner 隔离与旧调用兼容。
+
+**影响范围**
+- 前端 / 后端 / 数据 / 兼容性：仅改转化汇总表的分组维度选择、筛选区布局与币种控件；不改变聚合口径（明细事实表同源、原币未换算、冲正/取消按原值入账）、金额与计佣、末行合计规则；不传 group_dims 的旧调用仍按全维度返回，V4.199 行为兼容；无凭据泄露。
+
+**验证**
+- 专项 13/13、V4.199 兼容 14/14、广告主相关 434/434、全量 1353（1 个已知基线 error：scheduler_info 共享库缺 system_state 表，与本次无关）、前端 build、发版校验通过。线上仍 502（nginx upstream down，非本次代码），待目标机部署后按用户规则真实登录验收：显示字段勾选即改变列与聚合、常用/更多筛选分层、币种下拉多选、取消勾选联动。
+
 ## V4.201 根治「广告主名称==广告主ID」两列同值
 
 **发布日期**：2026-12-17 14:50

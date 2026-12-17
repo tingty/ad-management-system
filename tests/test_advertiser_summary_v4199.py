@@ -189,9 +189,11 @@ class TestFrontendContract(unittest.TestCase):
         self.assertIn("grainDraft", self.page)  # 天/月/年粒度
         self.assertIn("ad-total-row", self.page)
         self.assertIn("NUMERIC_KEYS", self.page)
-        # 维度由后端配置驱动：页面遍历 dims 生成 UiMultiSelect，d.key 动态来自 options
-        self.assertIn("dims.map((d) =>", self.page)
-        self.assertIn("options?.options?.[d.key]", self.page)
+        # 维度由后端配置驱动：V4.202 改为 renderDimFilter 统一生成 UiMultiSelect，
+        # 候选值取 options?.options?.[key]；提交仍按 d.key 序列化多选值。
+        self.assertIn("dims.filter", self.page)
+        self.assertIn("renderDimFilter", self.page)
+        self.assertIn("options?.options?.[key]", self.page)
         self.assertIn("(f as any)[d.key] = JSON.stringify(vals)", self.page)
         self.assertIn("当前加载 {summary.rows.length} 组", self.page)
 

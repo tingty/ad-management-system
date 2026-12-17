@@ -4798,8 +4798,10 @@ async def api_advertiser_report_summary(connection_id: Optional[int] = None,
                                         date_to: Optional[str] = None,
                                         date_to_exclusive: Optional[str] = None,
                                         currency_code: Optional[str] = None,
+                                        currency_codes: Optional[str] = None,
                                         keyword: Optional[str] = None,
                                         grain: str = advertiser_reports.DEFAULT_TIME_GRAIN,
+                                        group_dims: Optional[str] = None,
                                         advertiser_name: Optional[str] = None,
                                         advertiser_id: Optional[str] = None,
                                         connection_name: Optional[str] = None,
@@ -4812,6 +4814,7 @@ async def api_advertiser_report_summary(connection_id: Optional[int] = None,
     """V4.199：转化汇总表——时间桶 + 维度组合聚合销售 / 佣金，明细事实表同源口径。
 
     各维度支持多选（JSON 数组字符串），owner 隔离；本页合计只对数值字段求和。
+    V4.202：group_dims=勾选的显示字段（JSON 数组），决定分组；currency_codes=币种多选。
     """
     _ad_gate()
     multi = {
@@ -4825,8 +4828,9 @@ async def api_advertiser_report_summary(connection_id: Optional[int] = None,
     }
     return advertiser_reports.summary(
         db, user.id, connection_id=connection_id, date_from=date_from, date_to=date_to,
-        date_to_exclusive=date_to_exclusive, currency_code=currency_code, keyword=keyword,
-        grain=grain, multi=multi, page=page, page_size=page_size)
+        date_to_exclusive=date_to_exclusive, currency_code=currency_code,
+        currency_codes=currency_codes, keyword=keyword, grain=grain,
+        group_dims=group_dims, multi=multi, page=page, page_size=page_size)
 
 
 @router.get("/advertiser-data/reports/kpi")

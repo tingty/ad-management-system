@@ -555,6 +555,12 @@ SUMMARY_DIMENSIONS = {
     "event_name": "事件名称",
     "campaign_name": "品牌名称",
 }
+# V4.202：转化汇总表「显示字段可选 + 勾选即聚合」。
+# 固定维度：时间桶（grain 三选一）+ 广告主(connection_name) + 模板(template_name)，恒定进 GROUP BY。
+SUMMARY_FIXED_DIMENSIONS = ("connection_name", "template_name")
+# 可选维度：用户勾选才进 GROUP BY；默认只勾选 advertiser_name。
+SUMMARY_OPTIONAL_DIMENSIONS = ("advertiser_name", "advertiser_id", "event_name", "campaign_name")
+DEFAULT_GROUP_DIMS = ("advertiser_name",)  # 前端默认勾选；后端不传 group_dims 时仍用全维度兼容旧调用
 SUMMARY_TIME_GRAINS = {"day": "天", "month": "月", "year": "年"}
 DEFAULT_TIME_GRAIN = "day"
 
@@ -606,7 +612,8 @@ def _parse_multi(raw: Any) -> list[str]:
 def _summary_where(ids: list[int], *, connection_id: Optional[int] = None,
                    date_from: Optional[str] = None, date_to: Optional[str] = None,
                    date_to_exclusive: Optional[str] = None,
-                   currency_code: Optional[str] = None, keyword: Optional[str] = None,
+                   currency_code: Optional[str] = None, currency_codes: Optional[list[str]] = None,
+                   keyword: Optional[str] = None,
                    multi: Optional[dict[str, list[str]]] = None) -> tuple[str, dict, list[str]]:
     """汇总筛选：时间 / 连接 / 币种 / 关键词与明细同源，维度改为多选 IN。
 
@@ -637,6 +644,13 @@ def _summary_where(ids: list[int], *, connection_id: Optional[int] = None,
     if currency_code:
         clauses.append("f.currency_code = :currency_code")
         params["currency_code"] = str(currency_code).strip().upper()
+    if currency_codes:
+        # V4.202：币种下拉多选（JSON 数组），与单值 currency_code 取交集。
+        codes = [str(c).strip().upper() for c in currency_codes if str(c).strip()]
+        if codes:
+            clauses.append("f.currency_code IN :currency_codes")
+            params["currency_codes"] = codes
+            expanding.append("currency_codes")
     if keyword:
         # V4.200：关键词同时匹配广告主ID 与名称。
         clauses.append("(f.order_id LIKE :kw OR f.commission_id LIKE :kw "
@@ -668,8 +682,21 @@ def summary_options(db: Session, owner_id: int) -> dict:
         values = [str(v) for v in rows]
         truncated[column] = len(values) > SUMMARY_OPTION_LIMIT
         options[column] = values[:SUMMARY_OPTION_LIMIT]
+    # V4.202：币种下拉多选候选（owner 隔离，去重，带上限标记）
+    cur_rows = db.execute(
+        text("""SELECT DISTINCT currency_code AS v FROM api_unified_fact
+                 WHERE connection_id IN :ids AND currency_code IS NOT NULL AND currency_code <> ''
+                 ORDER BY v LIMIT :lim""").bindparams(bindparam("ids", expanding=True)),
+        {"ids": ids or [-1], "lim": SUMMARY_OPTION_LIMIT + 1},
+    ).scalars().all()
+    cur_values = [str(v) for v in cur_rows]
+    truncated["currency_code"] = len(cur_values) > SUMMARY_OPTION_LIMIT
+    options["currency_code"] = cur_values[:SUMMARY_OPTION_LIMIT]
     return {
         "dimensions": [{"key": k, "label": v} for k, v in SUMMARY_DIMENSIONS.items()],
+        "fixed_dimensions": list(SUMMARY_FIXED_DIMENSIONS),
+        "optional_dimensions": list(SUMMARY_OPTIONAL_DIMENSIONS),
+        "default_group_dims": list(DEFAULT_GROUP_DIMS),
         "time_grains": [{"key": k, "label": v} for k, v in SUMMARY_TIME_GRAINS.items()],
         "options": options,
         "truncated": truncated,
@@ -681,30 +708,41 @@ def summary_options(db: Session, owner_id: int) -> dict:
 def summary(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
             date_from: Optional[str] = None, date_to: Optional[str] = None,
             date_to_exclusive: Optional[str] = None,
-            currency_code: Optional[str] = None, keyword: Optional[str] = None,
+            currency_code: Optional[str] = None, currency_codes: Optional[Any] = None,
+            keyword: Optional[str] = None,
             grain: str = DEFAULT_TIME_GRAIN,
+            group_dims: Optional[Any] = None,
             multi: Optional[dict[str, Any]] = None,
             page: int = 1, page_size: int = 20) -> dict:
     """转化汇总：时间桶 + 维度组合聚合销售 / 佣金金额，明细事实表同源口径。
 
+    - group_dims（V4.202）：用户勾选的「显示字段」。固定维度（时间桶 + 广告主 + 模板）
+      恒定分组；可选维度仅勾选者进 GROUP BY。None / 空 → 全部维度（兼容 V4.199 旧调用）。
     - 维度多选（IN）与单选并存：任一维度传多选数组即按 IN 过滤；
     - 金额按 api_unified_fact 原值求和（原币未换算），不归并订单净额；
     - owner 隔离、参数绑定无拼接注入；分页与本页合计由同一批 rows 计算。
     """
     grain = grain if grain in SUMMARY_TIME_GRAINS else DEFAULT_TIME_GRAIN
     ids = _owned_ids(db, owner_id)
+    # 分组维度白名单：固定维度恒定 + 勾选的可选维度；未传则用全维度兼容旧调用。
+    if group_dims is None:
+        group_cols_dims = list(SUMMARY_DIMENSIONS)
+    else:
+        selected = set(_parse_multi(group_dims))
+        chosen_optional = [d for d in SUMMARY_OPTIONAL_DIMENSIONS if d in selected]
+        group_cols_dims = list(SUMMARY_FIXED_DIMENSIONS) + chosen_optional
     multi_values = {c: _parse_multi((multi or {}).get(c)) for c in SUMMARY_DIMENSIONS}
     where, params, expanding = _summary_where(
         ids, connection_id=connection_id, date_from=date_from, date_to=date_to,
-        date_to_exclusive=date_to_exclusive, currency_code=currency_code, keyword=keyword,
-        multi=multi_values)
+        date_to_exclusive=date_to_exclusive, currency_code=currency_code,
+        currency_codes=_parse_multi(currency_codes), keyword=keyword, multi=multi_values)
     binds = [bindparam(name, expanding=True) for name in expanding]
 
     page = max(1, int(page or 1))
     page_size = max(1, min(int(page_size or 20), 100))
     offset = (page - 1) * page_size
     bucket_expr = _time_bucket_expr(grain)
-    dim_cols = ", ".join(SUMMARY_DIMENSIONS)
+    dim_cols = ", ".join(group_cols_dims)
     group_cols = f"{bucket_expr}, {dim_cols}"
 
     count_sql = text(
@@ -725,7 +763,7 @@ def summary(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
 
     def _out(r):
         item = {"time_bucket": _iso(r["time_bucket"]) or "—"}
-        for col in SUMMARY_DIMENSIONS:
+        for col in group_cols_dims:
             item[col] = r[col] if r[col] not in (None, "") else "—"
         item["sale_amount_usd"] = _num(r["sale_amount_usd"])
         item["commission_amount_usd"] = _num(r["commission_amount_usd"])
@@ -737,9 +775,10 @@ def summary(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
         "sale_amount_usd": round(sum(r["sale_amount_usd"] for r in out_rows), 6),
         "commission_amount_usd": round(sum(r["commission_amount_usd"] for r in out_rows), 6),
     }
+    # 列顺序：时间桶 → 固定维度（广告主/模板）→ 勾选的可选维度 → 两个数值列。
     columns = [{"column_key": "time_bucket", "label": SUMMARY_TIME_GRAINS[grain], "format": "text", "unit": ""}]
-    columns += [{"column_key": k, "label": v, "format": "text", "unit": ""}
-                for k, v in SUMMARY_DIMENSIONS.items()]
+    columns += [{"column_key": k, "label": SUMMARY_DIMENSIONS[k], "format": "text", "unit": ""}
+                for k in group_cols_dims]
     columns += [
         {"column_key": "sale_amount_usd", "label": "销售金额", "format": "decimal2", "unit": ""},
         {"column_key": "commission_amount_usd", "label": "佣金金额", "format": "decimal2", "unit": ""},
@@ -752,6 +791,7 @@ def summary(db: Session, owner_id: int, *, connection_id: Optional[int] = None,
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size,
         "grain": grain,
+        "group_dims": list(group_cols_dims),
         "page_totals": page_totals,
         "source_table": "api_unified_fact",
         "note": "原币未换算；明细事实表同源口径，冲正/取消按原值入账",
